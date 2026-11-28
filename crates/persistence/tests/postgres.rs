@@ -4435,6 +4435,45 @@ async fn source_configuration_and_job_management_work() {
         .unwrap();
     assert_eq!(listed_provider.max_connections, 4);
     assert_eq!(listed_provider.timezone, "America/Denver");
+    assert!(listed_provider.enabled);
+
+    // A disabled source stays in the list, but it does not refresh.
+    sources
+        .update_source(
+            guide.source.id,
+            &SourceUpdate {
+                enabled: Some(false),
+                ..SourceUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    let listed_guide = sources
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|source| source.id == guide.source.id)
+        .expect("a disabled source stays in the source list");
+    assert!(!listed_guide.enabled);
+    assert!(
+        !sources
+            .list_due_sources()
+            .await
+            .unwrap()
+            .iter()
+            .any(|source| source.id == guide.source.id)
+    );
+    sources
+        .update_source(
+            guide.source.id,
+            &SourceUpdate {
+                enabled: Some(true),
+                ..SourceUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(
         sources
             .load_for_job(provider.source.id)

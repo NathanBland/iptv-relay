@@ -25,6 +25,8 @@ describe('management form schemas', () => {
       username: 'operator',
       password: 'secret',
       timezone: 'UTC',
+      alternativeBaseUrls: '',
+      maxConnections: 1,
     }).success).toBe(true)
   })
 
@@ -37,6 +39,8 @@ describe('management form schemas', () => {
       username: '',
       password: '',
       timezone: 'UTC',
+      alternativeBaseUrls: '',
+      maxConnections: 1,
     }).success).toBe(true)
   })
 
@@ -55,7 +59,7 @@ describe('management form schemas', () => {
   })
 
   it('rejects source values that could not reach a provider', () => {
-    const result = sourceSchema.safeParse({ name: 'X', kind: 'M3U', endpoint: 'file:///playlist.m3u', serverUrl: '', username: '', password: '', timezone: 'UTC' })
+    const result = sourceSchema.safeParse({ name: 'X', kind: 'M3U', endpoint: 'file:///playlist.m3u', serverUrl: '', username: '', password: '', timezone: 'UTC', alternativeBaseUrls: '', maxConnections: 1 })
     expect(result.success).toBe(false)
     if (result.success) return
     expect(result.error.issues.map((issue) => issue.message)).toEqual([
@@ -80,7 +84,7 @@ describe('management form schemas', () => {
   })
 
   it('requires safe provider settings when a source is edited', () => {
-    expect(sourceUpdateSchema.safeParse({ maxConnections: 3, timezone: 'America/Denver', enabled: true }).success).toBe(true)
+    expect(sourceUpdateSchema.safeParse({ maxConnections: 3, timezone: 'America/Denver', enabled: true, alternativeBaseUrls: '' }).success).toBe(true)
     expect(sourceUpdateSchema.safeParse({ maxConnections: 0, timezone: ' ', enabled: true }).success).toBe(false)
   })
 
