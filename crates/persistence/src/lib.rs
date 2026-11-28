@@ -891,6 +891,9 @@ impl SourceRepository {
 
     /// Lists source metadata without decrypting credential-bearing endpoints.
     ///
+    /// The list contains disabled sources. A disabled source does not refresh
+    /// and does not supply channels, but the operator can still see and edit it.
+    ///
     /// # Errors
     ///
     /// Returns [`PersistenceError`] if `PostgreSQL` data is unavailable or has
@@ -904,14 +907,12 @@ impl SourceRepository {
                        max_connections, source_timezone AS timezone, enabled,
                        cb_consecutive_failures, cb_opened_at, alternative_base_urls
                 FROM provider_accounts
-                WHERE enabled = true
                 UNION ALL
                 SELECT id, name, 'xmltv' AS kind, url_template AS endpoint,
                        revision, updated_at, refresh_interval_seconds, last_refreshed_at,
                        1 AS max_connections, timezone, enabled,
                        cb_consecutive_failures, cb_opened_at, '[]'::jsonb AS alternative_base_urls
                 FROM epg_sources
-                WHERE enabled = true
             )
             SELECT sources.id, sources.name, sources.kind, sources.endpoint,
                    sources.revision, sources.updated_at,

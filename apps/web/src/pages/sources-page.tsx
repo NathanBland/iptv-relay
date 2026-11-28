@@ -415,8 +415,8 @@ export function SourcesPage({ client = apiClient }: { client?: IptvApiClient }) 
                       </div>
                     ) : (
                       <div className="flex flex-col items-start gap-1">
-                        <HealthBadge state={source.state} />
-                        {source.state === 'degraded' ? (
+                        {source.enabled ? <HealthBadge state={source.state} /> : <Badge tone="neutral">Disabled</Badge>}
+                        {source.enabled && source.state === 'degraded' ? (
                           <SourceSyncFailure
                             sourceName={source.name}
                             status={syncStatusById.get(source.id)}
@@ -528,7 +528,8 @@ export function SourcesPage({ client = apiClient }: { client?: IptvApiClient }) 
                           size="sm"
                           className="text-slate-400 hover:text-ocean-400"
                           aria-label={`Sync ${source.name}`}
-                          disabled={syncMutation.isPending || syncingSourceIds.has(source.id)}
+                          title={source.enabled ? undefined : 'Enable the source to sync it'}
+                          disabled={!source.enabled || syncMutation.isPending || syncingSourceIds.has(source.id)}
                           onClick={() => syncMutation.mutate(source.id)}
                         >
                           {syncingSourceIds.has(source.id) || (syncMutation.isPending && syncMutation.variables === source.id) ? (

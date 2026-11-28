@@ -8912,7 +8912,7 @@
                 }
               }
             },
-            "description": "A refresh job is already queued or running"
+            "description": "A refresh job is already queued or running, or the source is disabled"
           },
           "503": {
             "content": {

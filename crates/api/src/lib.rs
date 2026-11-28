@@ -3831,7 +3831,7 @@ impl SourceSyncStatusResponse {
         (status = 401, body = ProblemDetails),
         (status = 403, body = ProblemDetails),
         (status = 404, body = ProblemDetails),
-        (status = 409, body = ProblemDetails, description = "A refresh job is already queued or running"),
+        (status = 409, body = ProblemDetails, description = "A refresh job is already queued or running, or the source is disabled"),
         (status = 503, body = ProblemDetails, description = "Persistence layer unavailable")
     )
 )]
@@ -3864,8 +3864,17 @@ async fn trigger_source_sync(
         Ok(sources) => sources,
         Err(error) => return persistence_error_response(error),
     };
-    if !sources.iter().any(|s| s.id == source_id) {
+    let Some(source) = sources.iter().find(|s| s.id == source_id) else {
         return not_found();
+    };
+    if !source.enabled {
+        return ProblemDetails::new(
+            StatusCode::CONFLICT,
+            "source-disabled",
+            "The source is disabled",
+            "enable the source before you trigger a refresh",
+        )
+        .response();
     }
 
     match job_repository

@@ -221,7 +221,7 @@ describe('expanded management pages', () => {
     await userEvent.type(within(dialog).getByLabelText('Timezone'), 'America/Denver')
     await userEvent.click(within(dialog).getByRole('checkbox'))
     await userEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }))
-    await waitFor(() => expect(update).toHaveBeenCalledWith('source-guide', { maxConnections: 3, timezone: 'America/Denver', enabled: false }))
+    await waitFor(() => expect(update).toHaveBeenCalledWith('source-guide', { maxConnections: 3, timezone: 'America/Denver', enabled: false, alternativeBaseUrls: [] }))
 
     await userEvent.click(screen.getByRole('button', { name: 'Sync Front Range tuner' }))
     await waitFor(() => expect(sync).toHaveBeenCalledWith('source-local'))
@@ -911,5 +911,21 @@ describe('expanded management pages', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Cancel sync' }))
     expect(await screen.findByText('Cancel endpoint offline.')).toBeInTheDocument()
     expect(cancel).toHaveBeenCalledWith('source-queued')
+  })
+
+  it('keeps a disabled source in the list and blocks its sync', async () => {
+    const client = new MockIptvApiClient()
+    vi.spyOn(client, 'getSources').mockResolvedValue([
+      { ...mockSources[0]!, id: 'source-disabled', name: 'Paused provider', enabled: false, state: 'degraded' },
+    ])
+    const sync = vi.spyOn(client, 'triggerSourceSync')
+    renderWithQuery(<SourcesPage client={client} />)
+    expect(await screen.findByText('Paused provider')).toBeInTheDocument()
+    expect(screen.getByText('Disabled')).toBeInTheDocument()
+    const syncButton = screen.getByRole('button', { name: 'Sync Paused provider' })
+    expect(syncButton).toBeDisabled()
+    await userEvent.click(syncButton)
+    expect(sync).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Edit Paused provider' })).toBeEnabled()
   })
 })
