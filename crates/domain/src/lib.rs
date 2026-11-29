@@ -8,6 +8,7 @@ mod catalog;
 mod config;
 mod epg;
 mod events;
+mod http;
 mod ids;
 mod reconcile;
 mod regions;
@@ -30,6 +31,7 @@ pub use events::{
     EventIdentityPolicy, EventLifecyclePolicy, EventMatch, EventRule, EventRuleSet,
     builtin_sports_event_rules,
 };
+pub use http::{DEFAULT_PROVIDER_USER_AGENT, PROVIDER_USER_AGENT_ENV, provider_user_agent};
 pub use ids::{ChannelId, EpgSourceId, EventRuleId, ProviderId, SourceId};
 pub use reconcile::{
     MappingCandidate, MappingContext, MappingDecision, MappingMethod, StationEvidence,

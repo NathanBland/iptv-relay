@@ -288,6 +288,7 @@ where
     ) -> Result<Option<IngestResult>, IngestError> {
         let download = &request.download;
         let client = Client::builder()
+            .user_agent(iptv_domain::provider_user_agent())
             .redirect(Policy::none())
             .gzip(false)
             .connect_timeout(download.stall_timeout)
@@ -522,6 +523,7 @@ where
         request: &DownloadRequest,
     ) -> Result<DownloadedArtifact, IngestError> {
         let client = Client::builder()
+            .user_agent(iptv_domain::provider_user_agent())
             .redirect(Policy::none())
             .gzip(false)
             .build()

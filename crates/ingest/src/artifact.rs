@@ -175,6 +175,7 @@ pub async fn download_http(
     limits: ArtifactLimits,
 ) -> Result<DownloadedArtifact, IngestError> {
     let client = Client::builder()
+        .user_agent(iptv_domain::provider_user_agent())
         .redirect(Policy::none())
         .gzip(false)
         .build()
