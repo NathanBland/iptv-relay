@@ -513,13 +513,17 @@ async fn fetch_hls_resource(
 ) -> Result<(HeaderMap, Bytes), ()> {
     let upstream = state
         .client
-        .get(url)
+        .get(url.clone())
         .headers(state.endpoint.headers.clone())
         .send()
         .await
-        .map_err(|_| ())?
-        .error_for_status()
-        .map_err(|_| ())?;
+        .map_err(|error| log_upstream_request_error("hls", error))?;
+    let summary = UpstreamResponseSummary::new(url.as_str(), &upstream);
+    if !upstream.status().is_success() {
+        let body = upstream_error_excerpt(upstream).await;
+        summary.log_rejected("hls", &body);
+        return Err(());
+    }
     if upstream
         .content_length()
         .is_some_and(|length| length > u64::try_from(state.config.max_response_bytes).unwrap())
@@ -677,23 +681,41 @@ async fn proxy_session(State(state): State<BrokerState>, Path(token): Path<Strin
     }
     let request_guard = Arc::clone(&state.request_lock).lock_owned().await;
 
-    let Ok(upstream) = state
+    let upstream = match state
         .client
         .get(state.endpoint.url.as_ref())
         .headers(state.endpoint.headers.clone())
         .send()
         .await
-    else {
-        return empty_response(StatusCode::BAD_GATEWAY);
+    {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            log_upstream_request_error("stream", error);
+            return empty_response(StatusCode::BAD_GATEWAY);
+        }
     };
+    let summary = UpstreamResponseSummary::new(state.endpoint.url.as_ref(), &upstream);
     if !upstream.status().is_success() {
+        let body = upstream_error_excerpt(upstream).await;
+        summary.log_rejected("stream", &body);
         return empty_response(StatusCode::BAD_GATEWAY);
     }
+    summary.log_accepted("stream");
 
     let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+    let mut tally = UpstreamBodyTally::default();
     let stream = upstream.bytes_stream().map(move |chunk| {
         let _request_guard = &request_guard;
-        chunk.map_err(|_| std::io::Error::other("upstream media read failed"))
+        match chunk {
+            Ok(chunk) => {
+                tally.add(chunk.len());
+                Ok(chunk)
+            }
+            Err(error) => {
+                tally.fail(error);
+                Err(std::io::Error::other("upstream media read failed"))
+            }
+        }
     });
     let mut response = Response::new(Body::from_stream(stream));
     let headers = response.headers_mut();
@@ -703,6 +725,150 @@ async fn proxy_session(State(state): State<BrokerState>, Path(token): Path<Strin
         headers.insert(header::CONTENT_TYPE, content_type);
     }
     response
+}
+
+/// The largest provider error body that the broker reads for a log excerpt.
+const UPSTREAM_ERROR_EXCERPT_BYTES: usize = 160;
+
+/// Redacted facts about one provider response.
+///
+/// The provider URL and the header values can contain credentials. This
+/// summary keeps only the status, the content type, the content length, and
+/// whether the provider redirected to a different host.
+struct UpstreamResponseSummary {
+    status: u16,
+    content_type: String,
+    content_length: Option<u64>,
+    redirected_to_other_host: bool,
+}
+
+impl UpstreamResponseSummary {
+    fn new(requested_url: &str, response: &reqwest::Response) -> Self {
+        let requested_host = reqwest::Url::parse(requested_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        Self {
+            status: response.status().as_u16(),
+            content_type: response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map_or_else(|| "none".to_owned(), sanitize_log_text),
+            content_length: response.content_length(),
+            redirected_to_other_host: requested_host.as_deref() != response.url().host_str(),
+        }
+    }
+
+    fn log_accepted(&self, request: &'static str) {
+        tracing::info!(
+            request,
+            status = self.status,
+            content_type = %self.content_type,
+            content_length = ?self.content_length,
+            redirected_to_other_host = self.redirected_to_other_host,
+            "media broker opened the provider response"
+        );
+    }
+
+    fn log_rejected(&self, request: &'static str, body: &str) {
+        tracing::warn!(
+            request,
+            status = self.status,
+            content_type = %self.content_type,
+            content_length = ?self.content_length,
+            redirected_to_other_host = self.redirected_to_other_host,
+            body_excerpt = %body,
+            "media broker received an unsuccessful provider status"
+        );
+    }
+}
+
+fn log_upstream_request_error(request: &'static str, error: reqwest::Error) {
+    tracing::warn!(
+        request,
+        timeout = error.is_timeout(),
+        connect = error.is_connect(),
+        redirect = error.is_redirect(),
+        error = %error.without_url(),
+        "media broker could not reach the provider"
+    );
+}
+
+/// Read a short, printable excerpt of a provider error body.
+///
+/// Provider error pages can echo the request. The excerpt drops URL text and
+/// any `key=value` pair so that credentials do not reach the log.
+async fn upstream_error_excerpt(response: reqwest::Response) -> String {
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while bytes.len() < UPSTREAM_ERROR_EXCERPT_BYTES {
+        match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
+            Ok(Some(Ok(chunk))) => bytes.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    bytes.truncate(UPSTREAM_ERROR_EXCERPT_BYTES);
+    redact_log_excerpt(&String::from_utf8_lossy(&bytes))
+}
+
+fn redact_log_excerpt(text: &str) -> String {
+    sanitize_log_text(text)
+        .split_whitespace()
+        .map(|word| {
+            let lower = word.to_ascii_lowercase();
+            if lower.contains("://") || word.contains('=') || lower.contains("password") {
+                "<redacted>"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sanitize_log_text(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+/// Count the bytes of one provider stream body and log the total at the end.
+#[derive(Default)]
+struct UpstreamBodyTally {
+    bytes: u64,
+    failure: Option<String>,
+}
+
+impl UpstreamBodyTally {
+    fn add(&mut self, length: usize) {
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(length).unwrap_or(u64::MAX));
+    }
+
+    fn fail(&mut self, error: reqwest::Error) {
+        self.failure = Some(error.without_url().to_string());
+    }
+}
+
+impl Drop for UpstreamBodyTally {
+    fn drop(&mut self) {
+        if let Some(error) = &self.failure {
+            tracing::warn!(
+                bytes = self.bytes,
+                error = %error,
+                "media broker provider stream failed"
+            );
+        } else {
+            tracing::info!(bytes = self.bytes, "media broker provider stream ended");
+        }
+    }
 }
 
 fn empty_response(status: StatusCode) -> Response {
@@ -747,6 +913,14 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn error_excerpts_drop_urls_and_key_value_pairs() {
+        let excerpt = redact_log_excerpt(
+            "Forbidden\r\nsee http://host/live/user/secret/1.ts token=abc Password: x",
+        );
+        assert_eq!(excerpt, "Forbidden see <redacted> <redacted> <redacted> x");
+    }
 
     #[test]
     fn tokens_have_more_than_256_bits_of_random_input() {
