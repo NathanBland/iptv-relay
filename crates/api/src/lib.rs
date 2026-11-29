@@ -190,7 +190,7 @@ impl AppState {
             tuner_count: config.tuner_count,
             runtime_versions: config.runtime_versions,
             started_at: Instant::now(),
-            media: HttpTsSessionManager::new(reqwest::Client::new()),
+            media: HttpTsSessionManager::new(iptv_media::provider_http_client()),
             internal_reservations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             internal_token_hash: token_hash(&config.admin_bootstrap_token),
             source_repository,

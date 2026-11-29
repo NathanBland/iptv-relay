@@ -1974,7 +1974,7 @@ async fn run_health_probe_with_core_config(
     };
     let pool_id = format!("{}:probe", target.provider_pool_id);
     let broker = ProviderSlotBroker::new(pool_id, HEALTH_PROBE_POOL_CAPACITY);
-    let client = Client::new();
+    let client = iptv_media::provider_http_client();
     let spec = StreamProbeSpec {
         url: url.into(),
         headers: HeaderMap::new(),

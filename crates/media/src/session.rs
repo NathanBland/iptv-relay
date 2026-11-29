@@ -990,6 +990,30 @@ struct ProcessRestartContext {
 /// The longest wait between two process restart attempts.
 const PROCESS_RESTART_DELAY_MAX: Duration = Duration::from_secs(2);
 
+/// A process that ends before this run time counts as a quick exit.
+const PROCESS_QUICK_EXIT_RUNTIME: Duration = Duration::from_secs(10);
+
+/// The wait before the restart that follows the first quick exit.
+const PROCESS_QUICK_EXIT_DELAY_BASE: Duration = Duration::from_secs(1);
+
+/// The longest wait before a restart that follows a quick exit.
+const PROCESS_QUICK_EXIT_DELAY_MAX: Duration = Duration::from_secs(8);
+
+/// Returns the wait before a restart after `quick_exits` quick exits in sequence.
+///
+/// A provider that refuses each request (for example with 401) makes the
+/// process end in seconds. The wait doubles after each quick exit, so the
+/// session does not send the provider a fast series of requests.
+fn quick_exit_restart_delay(quick_exits: u32) -> Duration {
+    if quick_exits == 0 {
+        return Duration::ZERO;
+    }
+    let factor = 1_u32 << (quick_exits - 1).min(16);
+    PROCESS_QUICK_EXIT_DELAY_BASE
+        .saturating_mul(factor)
+        .min(PROCESS_QUICK_EXIT_DELAY_MAX)
+}
+
 /// Runs the process input of a shared session until shutdown.
 ///
 /// The adapter process reconnects inside itself for short upstream faults.
@@ -1011,6 +1035,7 @@ async fn supervise_process_input(
 ) {
     let mut window_deadline: Option<Instant> = None;
     let mut started = Instant::now();
+    let mut quick_exits = 0_u32;
     let mut forwarder: Option<StagedForwarder> = None;
     loop {
         let exit = tokio::select! {
@@ -1049,8 +1074,15 @@ async fn supervise_process_input(
         if started.elapsed() >= context.recovery.max_window() {
             window_deadline = None;
         }
+        if started.elapsed() < PROCESS_QUICK_EXIT_RUNTIME {
+            quick_exits = quick_exits.saturating_add(1);
+        } else {
+            quick_exits = 0;
+        }
+        let restart_delay = quick_exit_restart_delay(quick_exits);
         let Some(restarted) =
-            restart_process_input(&context, &mut window_deadline, &mut shutdown).await
+            restart_process_input(&context, &mut window_deadline, &mut shutdown, restart_delay)
+                .await
         else {
             break;
         };
@@ -1178,6 +1210,7 @@ async fn restart_process_input(
     context: &ProcessRestartContext,
     window_deadline: &mut Option<Instant>,
     shutdown: &mut oneshot::Receiver<()>,
+    restart_delay: Duration,
 ) -> Option<RestartedProcessInput> {
     let ring = &context.ring;
     let diagnostics = &context.diagnostics;
@@ -1221,7 +1254,7 @@ async fn restart_process_input(
 
     let staging = MpegTsRing::new(ring.config());
     let staged_cursor = staging.subscribe_at_live_edge();
-    let attempts = start_replacement_process(context, staging.clone(), deadline);
+    let attempts = start_replacement_process(context, staging.clone(), deadline, restart_delay);
     let drain_wait = wait_for_viewer_drain(
         diagnostics,
         drain.generation,
@@ -1311,13 +1344,25 @@ async fn restart_process_input(
 
 /// Starts a replacement process into `staging`, with retries.
 ///
-/// Returns `None` when the recovery window ends or no viewer remains.
+/// The first attempt waits for `restart_delay`. Viewers receive null packets
+/// during the wait. Returns `None` when the recovery window ends or no viewer
+/// remains.
 async fn start_replacement_process(
     context: &ProcessRestartContext,
     staging: MpegTsRing,
     deadline: Instant,
+    restart_delay: Duration,
 ) -> Option<BrokeredProcessInputSession> {
     let diagnostics = &context.diagnostics;
+    if !restart_delay.is_zero() {
+        debug!(
+            provider_pool_id = %diagnostics.key().provider_pool_id,
+            source_id = %diagnostics.key().source_id,
+            delay_millis = restart_delay.as_millis(),
+            "media session waits before it restarts a process that ended quickly"
+        );
+        sleep_until_retry(deadline, restart_delay).await;
+    }
     let mut delay = context.recovery.retry_delay();
     let mut first_attempt = true;
     loop {
@@ -2271,6 +2316,17 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn quick_exit_restart_delay_doubles_to_the_limit() {
+        let delays: Vec<u64> = (0..7)
+            .map(|exits| quick_exit_restart_delay(exits).as_secs())
+            .collect();
+        assert_eq!(delays, [0, 1, 2, 4, 8, 8, 8]);
+        assert_eq!(
+            quick_exit_restart_delay(u32::MAX),
+            PROCESS_QUICK_EXIT_DELAY_MAX
+        );
+    }
     #[test]
     fn packetizer_aligns_arbitrary_http_chunks() {
         let expected: Vec<u8> = (0..8_u32).flat_map(packet).collect();

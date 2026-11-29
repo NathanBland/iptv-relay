@@ -55,3 +55,52 @@ pub use slate::{
     MeasuredStreamProfile, SlateKind, SlateOptions, SlateProfile, SlatedOpen, SlatedStream,
     SpliceMuxer, StartFailure, open_with_slates,
 };
+
+/// Returns the HTTP client for provider media requests.
+///
+/// The client sends the provider User-Agent from
+/// [`iptv_domain::provider_user_agent`]. Some providers refuse stream
+/// requests without a player User-Agent.
+#[must_use]
+pub fn provider_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(iptv_domain::provider_user_agent())
+        .build()
+        .unwrap_or_else(|_error| {
+            tracing::warn!(
+                "provider HTTP client construction failed; the client sends no User-Agent"
+            );
+            reqwest::Client::new()
+        })
+}
+
+#[cfg(test)]
+mod provider_client_tests {
+    use axum::{Router, http::HeaderMap, routing::get};
+
+    #[tokio::test]
+    async fn provider_client_sends_the_provider_user_agent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                headers
+                    .get(reqwest::header::USER_AGENT)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = super::provider_http_client()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, iptv_domain::provider_user_agent());
+    }
+}

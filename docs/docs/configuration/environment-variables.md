@@ -17,6 +17,7 @@ The gateway reads configuration from environment variables. The Compose file pas
 | `IPTV_ADMIN_PASSWORD_HASH` | _empty_ | Argon2id PHC hash. When set, the plaintext password is ignored. |
 | `IPTV_MASTER_KEY` | Required | Base64 32-byte key for secret encryption. |
 | `IPTV_TUNER_COUNT` | `1` | HDHomeRun tuner count for the environment output profile. |
+| `IPTV_PROVIDER_USER_AGENT` | `VLC/3.0.21 LibVLC/3.0.21` | User-Agent for provider catalog and stream requests. Some providers refuse requests without a player User-Agent. |
 | `IPTV_DEV_MODE` | `false` | Enable local development behavior. Keep this false for deployments. |
 | `IPTV_DEV_AUTH_DISABLED` | `false` | Disable web and control API authentication when `IPTV_DEV_MODE=true`. |
 | `RUST_LOG` | `info` | Log level filter. |
@@ -49,6 +50,7 @@ Keep the local `operator` password configured for break-glass access.
 | `IPTV_MASTER_KEY` | Required | Base64 32-byte key for secret encryption. |
 | `IPTV_WORKER_COUNT` | `4` | Number of worker replicas. |
 | `IPTV_WORKER_ID` | _derived from hostname_ | Override the worker ID. |
+| `IPTV_PROVIDER_USER_AGENT` | `VLC/3.0.21 LibVLC/3.0.21` | User-Agent for provider catalog and stream requests. Some providers refuse requests without a player User-Agent. |
 | `RUST_LOG` | `info` | Log level filter. |
 
 Each worker replica derives its worker ID from the container hostname when `IPTV_WORKER_ID` is not set.
