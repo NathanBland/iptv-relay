@@ -77,6 +77,8 @@ export interface Channel {
   providerName: string
   outputName: string
   nameOverride: string | null
+  /** Names of the providers that supply the channel streams. */
+  providers: string[]
   group: string
   tvgId: string
   streams: number

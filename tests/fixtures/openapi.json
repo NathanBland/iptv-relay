@@ -337,6 +337,13 @@
             "description": "Name that the provider sends.",
             "type": "string"
           },
+          "providers": {
+            "description": "Names of the providers that supply the channel streams.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "state": {
             "type": "string"
           },
@@ -354,6 +361,7 @@
           "name",
           "providerName",
           "outputName",
+          "providers",
           "group",
           "tvgId",
           "streams",
@@ -1946,6 +1954,13 @@
               "null"
             ]
           },
+          "providerId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "search": {
             "type": [
               "string",
@@ -2616,6 +2631,14 @@
               "null"
             ]
           },
+          "burstSeconds": {
+            "description": "How far ahead of real time the provider has delivered media, in seconds.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "capacityPackets": {
             "minimum": 0,
             "type": "integer"
@@ -2647,6 +2670,14 @@
               "null"
             ]
           },
+          "frameRate": {
+            "description": "Video frame rate measured from the video timestamps.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "lagEvents": {
             "format": "int64",
             "minimum": 0,
@@ -2666,10 +2697,28 @@
             },
             "type": "array"
           },
+          "measuredBitrateKbps": {
+            "description": "Mean bitrate measured from the stream clock, in kilobits per second.\nAbsent until the session has about 10 s of media.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "overwrittenPackets": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "peakBitrateKbps": {
+            "description": "Highest bitrate over any 5 s of media, in kilobits per second.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "providerActiveSessions": {
             "minimum": 0,
@@ -2698,6 +2747,14 @@
           "retainedPackets": {
             "minimum": 0,
             "type": "integer"
+          },
+          "ringSeconds": {
+            "description": "Media seconds that the ring holds at the measured peak bitrate.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "sourceId": {
             "type": "string"
@@ -2760,6 +2817,14 @@
         "properties": {
           "enabled": {
             "type": "boolean"
+          },
+          "providerId": {
+            "description": "Limit a group change to channels with a stream from this provider account.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3642,7 +3707,7 @@
       "name": "MIT"
     },
     "title": "iptv-api",
-    "version": "0.3.1"
+    "version": "0.4.15"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -4452,6 +4517,16 @@
             "required": false,
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
             }
           },
           {
@@ -5419,6 +5494,16 @@
             }
           },
           {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
             "description": "Page size, 1-500, default 100",
             "in": "query",
             "name": "limit",
@@ -5644,6 +5729,16 @@
             "name": "search",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
               "type": "string"
             }
           },
@@ -6105,6 +6200,18 @@
     "/api/v1/groups": {
       "get": {
         "operationId": "list_groups",
+        "parameters": [
+          {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -6803,6 +6910,16 @@
             "description": "Restrict to one canonical channel",
             "in": "query",
             "name": "channelId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
             "required": false,
             "schema": {
               "format": "uuid",
