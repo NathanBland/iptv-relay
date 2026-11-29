@@ -639,6 +639,8 @@ struct PageQuery {
     #[serde(default)]
     channel_id: Option<Uuid>,
     #[serde(default)]
+    provider_id: Option<Uuid>,
+    #[serde(default)]
     limit: Option<i64>,
     #[serde(default)]
     offset: Option<i64>,
@@ -4136,15 +4138,19 @@ async fn update_source(
     }
 }
 
-#[utoipa::path(get, path = "/api/v1/groups", tag = "channels", responses((status = 200, body = [GroupResponse])))]
-async fn list_groups(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[utoipa::path(get, path = "/api/v1/groups", tag = "channels", params(("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account")), responses((status = 200, body = [GroupResponse])))]
+async fn list_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<PageQuery>,
+) -> Response {
     if let Some(response) = require_admin(&state, &headers) {
         return response;
     }
     let Some(catalog) = &state.catalog_repository else {
         return persistence_unavailable();
     };
-    match catalog.list_groups().await {
+    match catalog.list_groups(query.provider_id).await {
         Ok(groups) => Json(
             groups
                 .iter()
@@ -4406,7 +4412,7 @@ async fn close_dead_letter(
     }
 }
 
-#[utoipa::path(get, path = "/api/v1/channels", tag = "channels", params(("search" = Option<String>, Query, description = "Case-insensitive name or group fragment"), ("group" = Option<String>, Query, description = "Exact group name"), ("enabled" = Option<bool>, Query, description = "Filter by enabled state"), ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"), ("offset" = Option<i64>, Query, description = "Zero-based page offset")), responses((status = 200, body = ChannelPageResponse)))]
+#[utoipa::path(get, path = "/api/v1/channels", tag = "channels", params(("search" = Option<String>, Query, description = "Case-insensitive name or group fragment"), ("group" = Option<String>, Query, description = "Exact group name"), ("enabled" = Option<bool>, Query, description = "Filter by enabled state"), ("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account"), ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"), ("offset" = Option<i64>, Query, description = "Zero-based page offset")), responses((status = 200, body = ChannelPageResponse)))]
 async fn list_channels(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4420,6 +4426,7 @@ async fn list_channels(
             search: query.search,
             group: query.group,
             enabled: query.enabled,
+            provider_id: query.provider_id,
             limit: query.limit,
             offset: query.offset,
         };
@@ -4665,6 +4672,9 @@ async fn create_channel(
 #[serde(rename_all = "camelCase")]
 struct SetEnabledRequest {
     enabled: bool,
+    /// Limit a group change to channels with a stream from this provider account.
+    #[serde(default)]
+    provider_id: Option<Uuid>,
 }
 
 #[utoipa::path(
@@ -4800,7 +4810,7 @@ async fn set_group_enabled(
     }
     if let Some(catalog) = &state.catalog_repository {
         match catalog
-            .set_group_enabled(&group_name, request.enabled)
+            .set_group_enabled(&group_name, request.enabled, request.provider_id)
             .await
         {
             Ok(count) => {
@@ -4851,7 +4861,10 @@ async fn set_all_groups_enabled(
         return response;
     }
     if let Some(catalog) = &state.catalog_repository {
-        match catalog.set_all_groups_enabled(request.enabled).await {
+        match catalog
+            .set_all_groups_enabled(request.enabled, request.provider_id)
+            .await
+        {
             Ok(count) => {
                 return Json(SaveResult {
                     ok: true,
@@ -4880,7 +4893,7 @@ async fn set_all_groups_enabled(
     .into_response()
 }
 
-#[utoipa::path(get, path = "/api/v1/programmes", tag = "guide", params(("channelId" = Option<Uuid>, Query, description = "Restrict to one canonical channel"), ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"), ("offset" = Option<i64>, Query, description = "Zero-based page offset")), responses((status = 200, body = ProgrammePageResponse)))]
+#[utoipa::path(get, path = "/api/v1/programmes", tag = "guide", params(("channelId" = Option<Uuid>, Query, description = "Restrict to one canonical channel"), ("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account"), ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"), ("offset" = Option<i64>, Query, description = "Zero-based page offset")), responses((status = 200, body = ProgrammePageResponse)))]
 async fn list_programmes(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4895,6 +4908,7 @@ async fn list_programmes(
             from: None,
             search: query.search,
             now: Some(Timestamp::now()),
+            provider_id: query.provider_id,
             limit: query.limit,
             offset: query.offset,
         };
@@ -5272,6 +5286,7 @@ async fn rollback_reconciliation(
     tag = "guide",
     params(
         ("reviewStatus" = Option<String>, Query, description = "Filter by review status: applied, review, rejected, manual"),
+        ("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account"),
         ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"),
         ("offset" = Option<i64>, Query, description = "Zero-based page offset")
     ),
@@ -5297,8 +5312,11 @@ async fn list_epg_mappings(
         .get("offset")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
+    let provider_id = params
+        .get("providerId")
+        .and_then(|v| Uuid::parse_str(v).ok());
     match catalog
-        .list_epg_mappings(review_status, limit, offset)
+        .list_epg_mappings(review_status, limit, offset, provider_id)
         .await
     {
         Ok(page) => Json(EpgMappingPageResponse {
@@ -5318,6 +5336,7 @@ async fn list_epg_mappings(
     tag = "guide",
     params(
         ("search" = Option<String>, Query, description = "Search by channel name"),
+        ("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account"),
         ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"),
         ("offset" = Option<i64>, Query, description = "Zero-based page offset")
     ),
@@ -5343,7 +5362,13 @@ async fn list_unmapped_channels(
         .get("offset")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    match catalog.list_unmapped_channels(search, limit, offset).await {
+    let provider_id = params
+        .get("providerId")
+        .and_then(|v| Uuid::parse_str(v).ok());
+    match catalog
+        .list_unmapped_channels(search, limit, offset, provider_id)
+        .await
+    {
         Ok(page) => Json(UnmappedChannelPageResponse {
             total: page.total,
             limit,

@@ -3,6 +3,7 @@ import { LayoutGrid, Loader2, Power, PowerOff } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { LoadingPage } from '@/components/loading-page'
 import { PageHeader } from '@/components/page-header'
+import { ProviderFilter } from '@/components/provider-filter'
 import { RegionFilter } from '@/components/region-filter'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -10,6 +11,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { apiClient } from '@/lib/api/client'
 import { apiQueries } from '@/lib/api/queries'
+import { useProviderFilter } from '@/lib/hooks/use-provider-filter'
 import type { Group, IptvApiClient } from '@/lib/api/types'
 
 function groupStatus(group: Group): 'all-enabled' | 'all-disabled' | 'partial' {
@@ -102,15 +104,16 @@ function GroupCard({
 export function GroupsPage({ client = apiClient }: { client?: IptvApiClient }) {
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
+  const [providerId, setProviderId] = useProviderFilter()
   const [pendingGroup, setPendingGroup] = useState<string | null>(null)
   const [pendingDirection, setPendingDirection] = useState<'enable' | 'disable' | null>(null)
   const [bulkPending, setBulkPending] = useState<'enable' | 'disable' | null>(null)
 
-  const groupsQuery = useQuery({ ...apiQueries(client).groups })
+  const groupsQuery = useQuery({ ...apiQueries(client).groups(providerId || undefined) })
 
   const toggleMutation = useMutation({
     mutationFn: ({ groupName, enabled }: { groupName: string; enabled: boolean }) =>
-      client.setGroupEnabled(groupName, enabled),
+      client.setGroupEnabled(groupName, enabled, providerId || undefined),
     onMutate: ({ groupName, enabled }) => {
       setPendingGroup(groupName)
       setPendingDirection(enabled ? 'enable' : 'disable')
@@ -128,7 +131,7 @@ export function GroupsPage({ client = apiClient }: { client?: IptvApiClient }) {
 
   const bulkMutation = useMutation({
     mutationFn: ({ enabled }: { enabled: boolean }) =>
-      client.setAllGroupsEnabled(enabled),
+      client.setAllGroupsEnabled(enabled, providerId || undefined),
     onMutate: ({ enabled }) => setBulkPending(enabled ? 'enable' : 'disable'),
     onSettled: () => setBulkPending(null),
     onSuccess: () => {
@@ -169,6 +172,7 @@ export function GroupsPage({ client = apiClient }: { client?: IptvApiClient }) {
               placeholder="Search by group name"
             />
           </label>
+          <ProviderFilter client={client} value={providerId} onChange={setProviderId} />
           <div className="flex items-center gap-2">
             <Button
               variant="secondary"

@@ -100,6 +100,7 @@ export interface ChannelQuery {
   search?: string
   group?: string
   enabled?: boolean
+  providerId?: string
   limit?: number
   offset?: number
 }
@@ -118,6 +119,7 @@ export interface Group {
 export interface ProgrammeQuery {
   channelId?: string
   search?: string
+  providerId?: string
   limit?: number
   offset?: number
 }
@@ -767,7 +769,7 @@ export interface IptvApiClient {
   cancelSourceSync(sourceId: string): Promise<{ ok: boolean; message: string }>
   getSourceSyncStatus(sourceId: string): Promise<SourceSyncStatus>
   updateSource(id: string, input: SourceUpdateInput): Promise<void>
-  getGroups(): Promise<Group[]>
+  getGroups(providerId?: string): Promise<Group[]>
   getRegionSettings(): Promise<RegionSettingsResponse>
   updateRegionSettings(input: { timezone: string; enabledPrefixes: string[] }): Promise<RegionSettings>
   applyRegionFilter(input: { enabledPrefixes: string[] }): Promise<{ enabled: number; disabled: number }>
@@ -775,14 +777,14 @@ export interface IptvApiClient {
   getChannelPreview(channelId: string): Promise<ChannelPreview>
   setChannelEnabled(channelId: string, enabled: boolean): Promise<SaveResult>
   setChannelName(channelId: string, nameOverride: string | null): Promise<Channel>
-  setGroupEnabled(groupName: string, enabled: boolean): Promise<SaveResult>
-  setAllGroupsEnabled(enabled: boolean): Promise<SaveResult>
+  setGroupEnabled(groupName: string, enabled: boolean, providerId?: string): Promise<SaveResult>
+  setAllGroupsEnabled(enabled: boolean, providerId?: string): Promise<SaveResult>
   getProgrammes(query?: ProgrammeQuery): Promise<ProgrammePage>
   reconcileEpg(): Promise<EpgReconcileResult>
   listReconciliationRevisions(sourceId: string): Promise<ReconciliationRevision[]>
   rollbackReconciliation(sourceId: string, input: ReconciliationRollbackInput): Promise<ReconciliationRollbackResult>
-  getEpgMappings(reviewStatus?: string, limit?: number, offset?: number): Promise<EpgMappingPage>
-  getUnmappedChannels(search?: string, limit?: number, offset?: number): Promise<UnmappedChannelPage>
+  getEpgMappings(reviewStatus?: string, limit?: number, offset?: number, providerId?: string): Promise<EpgMappingPage>
+  getUnmappedChannels(search?: string, limit?: number, offset?: number, providerId?: string): Promise<UnmappedChannelPage>
   getReviewCandidates(channelId: string): Promise<ReviewCandidate[]>
   searchEpgChannels(query: string, limit?: number): Promise<EpgChannelSearchResult[]>
   setChannelEpgMapping(channelId: string, epgChannelId: string): Promise<void>

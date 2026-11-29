@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, ChevronLeft, ChevronRight, History, Link2, RefreshCw, RotateCcw, Search, Unlink, X } from 'lucide-react'
 import { useState } from 'react'
 import { PageHeader } from '@/components/page-header'
+import { ProviderFilter } from '@/components/provider-filter'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
@@ -9,6 +10,7 @@ import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { apiClient, IptvApiError } from '@/lib/api/client'
 import { apiQueries } from '@/lib/api/queries'
+import { useProviderFilter } from '@/lib/hooks/use-provider-filter'
 import type { EpgMapping, IptvApiClient, ReconciliationRevision } from '@/lib/api/types'
 
 const PAGE_SIZE = 50
@@ -24,6 +26,7 @@ interface BulkReviewResult {
 export function EpgMappingsPage({ client = apiClient }: { client?: IptvApiClient }) {
   const [tab, setTab] = useState<Tab>('mapped')
   const [search, setSearch] = useState('')
+  const [providerId, setProviderId] = useProviderFilter()
   const [page, setPage] = useState(0)
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<string>>(new Set())
   const [bulkReviewAction, setBulkReviewAction] = useState<BulkReviewAction | null>(null)
@@ -44,14 +47,14 @@ export function EpgMappingsPage({ client = apiClient }: { client?: IptvApiClient
   const reviewStatus = tab === 'review' ? 'review' : tab === 'mapped' ? 'applied' : undefined
 
   const mappingsQuery = useQuery({
-    queryKey: ['epg-mappings', reviewStatus, page],
-    queryFn: () => client.getEpgMappings(reviewStatus, PAGE_SIZE, page * PAGE_SIZE),
+    queryKey: ['epg-mappings', reviewStatus, page, providerId],
+    queryFn: () => client.getEpgMappings(reviewStatus, PAGE_SIZE, page * PAGE_SIZE, providerId || undefined),
     enabled: tab === 'mapped' || tab === 'review',
   })
 
   const unmappedQuery = useQuery({
-    queryKey: ['epg-unmapped', search, page],
-    queryFn: () => client.getUnmappedChannels(search || undefined, PAGE_SIZE, page * PAGE_SIZE),
+    queryKey: ['epg-unmapped', search, page, providerId],
+    queryFn: () => client.getUnmappedChannels(search || undefined, PAGE_SIZE, page * PAGE_SIZE, providerId || undefined),
     enabled: tab === 'unmapped',
   })
 
@@ -146,6 +149,7 @@ export function EpgMappingsPage({ client = apiClient }: { client?: IptvApiClient
               <Input className="pl-9" value={search} onChange={(event) => { setSearch(event.target.value); setPage(0) }} placeholder="Search channel name" />
             </label>
           ) : null}
+          <ProviderFilter client={client} value={providerId} onChange={(value) => { setProviderId(value); setPage(0); setSelectedReviewIds(new Set()) }} />
           <p role="status" className="text-xs text-slate-500">
             {mappingsQuery.isFetching || unmappedQuery.isFetching ? 'Loading…' : `${total.toLocaleString()} channels`}
           </p>

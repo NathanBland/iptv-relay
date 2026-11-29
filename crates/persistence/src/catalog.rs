@@ -1861,6 +1861,10 @@ impl CatalogRepository {
                    OR lower(coalesce(group_name, '')) LIKE lower($1) ESCAPE '\')
               AND ($2::text IS NULL OR lower(coalesce(group_name, '')) = lower($2))
               AND ($5::bool IS NULL OR enabled = $5)
+              AND ($6::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = channels.id AND pps.provider_account_id = $6))
             ",
         )
         .bind(pattern.as_deref())
@@ -1868,6 +1872,7 @@ impl CatalogRepository {
         .bind(limit)
         .bind(offset)
         .bind(query.enabled)
+        .bind(query.provider_id)
         .fetch_one(&self.pool)
         .await?;
 
@@ -1881,6 +1886,10 @@ impl CatalogRepository {
                        OR lower(coalesce(group_name, '')) LIKE lower($1) ESCAPE '\')
                   AND ($2::text IS NULL OR lower(coalesce(group_name, '')) = lower($2))
                   AND ($5::bool IS NULL OR enabled = $5)
+                  AND ($6::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = channels.id AND pps.provider_account_id = $6))
                 ORDER BY channel_number, id
                 LIMIT $3 OFFSET $4
             )
@@ -1925,6 +1934,7 @@ impl CatalogRepository {
         .bind(limit)
         .bind(offset)
         .bind(query.enabled)
+        .bind(query.provider_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -1983,17 +1993,25 @@ impl CatalogRepository {
     ///
     /// Returns [`PersistenceError::Database`] when the query fails.
     #[allow(clippy::missing_errors_doc)]
-    pub async fn list_groups(&self) -> Result<Vec<GroupRow>, PersistenceError> {
+    pub async fn list_groups(
+        &self,
+        provider_id: Option<Uuid>,
+    ) -> Result<Vec<GroupRow>, PersistenceError> {
         let rows = sqlx::query_as::<_, GroupRow>(
             r"
             SELECT coalesce(group_name, 'Uncategorized') AS name,
                    count(*) AS channel_count,
                    count(*) FILTER (WHERE enabled) AS enabled_count
             FROM channels
+            WHERE ($1::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = channels.id AND pps.provider_account_id = $1))
             GROUP BY group_name
             ORDER BY count(*) DESC, name
             ",
         )
+        .bind(provider_id)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
@@ -2050,11 +2068,16 @@ impl CatalogRepository {
               AND ($3::text IS NULL
                    OR lower(title) LIKE lower($3) ESCAPE '\'
                    OR lower(channel_name) LIKE lower($3) ESCAPE '\')
+              AND ($4::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = programme_rows.channel_id AND pps.provider_account_id = $4))
             ",
         )
         .bind(query.channel_id)
         .bind(query.from)
         .bind(pattern.as_deref())
+        .bind(query.provider_id)
         .fetch_one(&self.pool)
         .await?;
 
@@ -2088,6 +2111,10 @@ impl CatalogRepository {
               AND ($3::text IS NULL
                    OR lower(title) LIKE lower($3) ESCAPE '\'
                    OR lower(channel_name) LIKE lower($3) ESCAPE '\')
+              AND ($7::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = programme_rows.channel_id AND pps.provider_account_id = $7))
             ORDER BY
                 CASE
                     WHEN starts_at <= $4 AND stops_at > $4 THEN 0
@@ -2106,6 +2133,7 @@ impl CatalogRepository {
         .bind(now)
         .bind(limit)
         .bind(offset)
+        .bind(query.provider_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -2926,12 +2954,21 @@ impl CatalogRepository {
         &self,
         group_name: &str,
         enabled: bool,
+        provider_id: Option<Uuid>,
     ) -> Result<u64, PersistenceError> {
         let rows = sqlx::query(
-            "UPDATE channels SET enabled = $2, updated_at = now() WHERE group_name = $1 AND enabled != $2",
+            r"
+            UPDATE channels SET enabled = $2, updated_at = now()
+            WHERE group_name = $1 AND enabled != $2
+              AND ($3::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = channels.id AND pps.provider_account_id = $3))
+            ",
         )
         .bind(group_name)
         .bind(enabled)
+        .bind(provider_id)
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -2948,13 +2985,26 @@ impl CatalogRepository {
     ///
     /// Returns [`PersistenceError::Database`] when the query fails.
     #[allow(clippy::missing_errors_doc)]
-    pub async fn set_all_groups_enabled(&self, enabled: bool) -> Result<u64, PersistenceError> {
-        let rows =
-            sqlx::query("UPDATE channels SET enabled = $1, updated_at = now() WHERE enabled != $1")
-                .bind(enabled)
-                .execute(&self.pool)
-                .await?
-                .rows_affected();
+    pub async fn set_all_groups_enabled(
+        &self,
+        enabled: bool,
+        provider_id: Option<Uuid>,
+    ) -> Result<u64, PersistenceError> {
+        let rows = sqlx::query(
+            r"
+            UPDATE channels SET enabled = $1, updated_at = now()
+            WHERE enabled != $1
+              AND ($2::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = channels.id AND pps.provider_account_id = $2))
+            ",
+        )
+        .bind(enabled)
+        .bind(provider_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         Ok(rows)
     }
 
@@ -4049,65 +4099,54 @@ impl CatalogRepository {
         review_status: Option<&str>,
         limit: i64,
         offset: i64,
+        provider_id: Option<Uuid>,
     ) -> Result<EpgMappingPage, PersistenceError> {
         let limit = limit.clamp(1, MAX_PAGE_SIZE);
         let offset = offset.max(0);
-        let total: i64 = if let Some(status) = review_status {
-            sqlx::query_scalar(
-                "SELECT count(*) FROM channel_epg_mappings m JOIN channels c ON c.id = m.channel_id WHERE c.enabled = true AND m.review_status = $1",
-            )
-            .bind(status)
-            .fetch_one(&self.pool)
-            .await?
-        } else {
-            sqlx::query_scalar("SELECT count(*) FROM channel_epg_mappings m JOIN channels c ON c.id = m.channel_id WHERE c.enabled = true")
-                .fetch_one(&self.pool)
-                .await?
-        };
-        let rows: Vec<EpgMappingRow> = if let Some(status) = review_status {
-            sqlx::query_as(
-                r"
-                SELECT m.channel_id, m.epg_channel_id, m.method, m.confidence,
-                       m.evidence, m.review_status, m.reviewed_by, m.reviewed_at,
-                       m.revision, m.updated_at,
-                       c.name AS channel_name, c.canonical_key,
-                       ec.xmltv_id AS epg_xmltv_id,
-                       ec.display_names->0->>'value' AS epg_display_name
-                FROM channel_epg_mappings m
-                JOIN channels c ON c.id = m.channel_id
-                LEFT JOIN epg_channels ec ON ec.id = m.epg_channel_id
-                WHERE c.enabled = true AND m.review_status = $1
-                ORDER BY m.confidence DESC, c.name
-                LIMIT $2 OFFSET $3
-                ",
-            )
-            .bind(status)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                r"
-                SELECT m.channel_id, m.epg_channel_id, m.method, m.confidence,
-                       m.evidence, m.review_status, m.reviewed_by, m.reviewed_at,
-                       m.revision, m.updated_at,
-                       c.name AS channel_name, c.canonical_key,
-                       ec.xmltv_id AS epg_xmltv_id,
-                       ec.display_names->0->>'value' AS epg_display_name
-                FROM channel_epg_mappings m
-                JOIN channels c ON c.id = m.channel_id
-                LEFT JOIN epg_channels ec ON ec.id = m.epg_channel_id
-                WHERE c.enabled = true
-                ORDER BY m.confidence DESC, c.name
-                LIMIT $1 OFFSET $2
-                ",
-            )
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await?
-        };
+        let total: i64 = sqlx::query_scalar(
+            r"
+            SELECT count(*)
+            FROM channel_epg_mappings m
+            JOIN channels c ON c.id = m.channel_id
+            WHERE c.enabled = true
+              AND ($1::text IS NULL OR m.review_status = $1)
+              AND ($2::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = c.id AND pps.provider_account_id = $2))
+            ",
+        )
+        .bind(review_status)
+        .bind(provider_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let rows: Vec<EpgMappingRow> = sqlx::query_as(
+            r"
+            SELECT m.channel_id, m.epg_channel_id, m.method, m.confidence,
+                   m.evidence, m.review_status, m.reviewed_by, m.reviewed_at,
+                   m.revision, m.updated_at,
+                   c.name AS channel_name, c.canonical_key,
+                   ec.xmltv_id AS epg_xmltv_id,
+                   ec.display_names->0->>'value' AS epg_display_name
+            FROM channel_epg_mappings m
+            JOIN channels c ON c.id = m.channel_id
+            LEFT JOIN epg_channels ec ON ec.id = m.epg_channel_id
+            WHERE c.enabled = true
+              AND ($1::text IS NULL OR m.review_status = $1)
+              AND ($4::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = c.id AND pps.provider_account_id = $4))
+            ORDER BY m.confidence DESC, c.name
+            LIMIT $2 OFFSET $3
+            ",
+        )
+        .bind(review_status)
+        .bind(limit)
+        .bind(offset)
+        .bind(provider_id)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(EpgMappingPage { total, items: rows })
     }
 
@@ -4122,6 +4161,7 @@ impl CatalogRepository {
         search: Option<&str>,
         limit: i64,
         offset: i64,
+        provider_id: Option<Uuid>,
     ) -> Result<UnmappedChannelPage, PersistenceError> {
         let limit = limit.clamp(1, MAX_PAGE_SIZE);
         let offset = offset.max(0);
@@ -4135,9 +4175,14 @@ impl CatalogRepository {
               AND c.canonical_key NOT LIKE 'stream:%'
               AND NOT EXISTS (SELECT 1 FROM channel_epg_mappings m WHERE m.channel_id = c.id)
               AND ($1::text = '' OR lower(c.name) LIKE $1)
+              AND ($2::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = c.id AND pps.provider_account_id = $2))
             ",
         )
         .bind(&search_pattern)
+        .bind(provider_id)
         .fetch_one(&self.pool)
         .await?;
         let rows: Vec<UnmappedChannelRow> = sqlx::query_as(
@@ -4150,6 +4195,10 @@ impl CatalogRepository {
               AND c.canonical_key NOT LIKE 'stream:%'
               AND NOT EXISTS (SELECT 1 FROM channel_epg_mappings m WHERE m.channel_id = c.id)
               AND ($1::text = '' OR lower(c.name) LIKE $1)
+              AND ($4::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM channel_streams pcs
+                       JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                       WHERE pcs.channel_id = c.id AND pps.provider_account_id = $4))
             ORDER BY c.name
             LIMIT $2 OFFSET $3
             ",
@@ -4157,6 +4206,7 @@ impl CatalogRepository {
         .bind(&search_pattern)
         .bind(limit)
         .bind(offset)
+        .bind(provider_id)
         .fetch_all(&self.pool)
         .await?;
         Ok(UnmappedChannelPage { total, items: rows })
@@ -4412,6 +4462,8 @@ pub struct ChannelQuery {
     pub search: Option<String>,
     pub group: Option<String>,
     pub enabled: Option<bool>,
+    /// Keep only channels with a stream from this provider account.
+    pub provider_id: Option<Uuid>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -4538,6 +4590,8 @@ pub struct ProgrammeQuery {
     pub search: Option<String>,
     /// Reference instant for deterministic current-then-upcoming ordering.
     pub now: Option<Timestamp>,
+    /// Keep only programmes of channels with a stream from this provider account.
+    pub provider_id: Option<Uuid>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }

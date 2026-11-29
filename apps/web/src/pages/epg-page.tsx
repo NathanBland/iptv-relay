@@ -3,6 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { CalendarDays, ChevronLeft, ChevronRight, Search } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { PageHeader } from '@/components/page-header'
+import { ProviderFilter } from '@/components/provider-filter'
 import { LoadingPage } from '@/components/loading-page'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -11,6 +12,7 @@ import { Input } from '@/components/ui/input'
 import { apiClient } from '@/lib/api/client'
 import { apiQueries } from '@/lib/api/queries'
 import { useDebouncedValue } from '@/lib/hooks/use-debounced-value'
+import { useProviderFilter } from '@/lib/hooks/use-provider-filter'
 import { formatProgrammeTime } from '@/lib/programmes'
 import type { IptvApiClient } from '@/lib/api/types'
 
@@ -19,11 +21,13 @@ const PAGE_SIZE = 100
 export function EpgPage({ client = apiClient }: { client?: IptvApiClient }) {
   const [searchInput, setSearchInput] = useState('')
   const [page, setPage] = useState(0)
+  const [providerId, setProviderId] = useProviderFilter()
   const debouncedSearch = useDebouncedValue(searchInput, 300)
   const programmeQuery = {
     limit: PAGE_SIZE,
     offset: page * PAGE_SIZE,
     ...(debouncedSearch ? { search: debouncedSearch } : {}),
+    ...(providerId ? { providerId } : {}),
   }
   const query = useQuery({
     ...apiQueries(client).programmes(programmeQuery),
@@ -62,6 +66,7 @@ export function EpgPage({ client = apiClient }: { client?: IptvApiClient }) {
                 <Input className="pl-9" value={searchInput} onChange={(event) => { setSearchInput(event.target.value); setPage(0) }} placeholder="Search channel or title" />
               </label>
             </div>
+            <ProviderFilter client={client} value={providerId} onChange={(value) => { setProviderId(value); setPage(0) }} />
             <Badge tone="success">{total.toLocaleString()} slots</Badge>
           </CardHeader>
           <CardContent className="p-0">
