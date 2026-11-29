@@ -13,7 +13,7 @@ export function apiQueries(client: IptvApiClient = apiClient) {
       staleTime: Infinity,
       enabled: !!sourceId,
     }),
-    groups: queryOptions({ queryKey: ['groups'], queryFn: () => client.getGroups() }),
+    groups: (providerId?: string) => queryOptions({ queryKey: ['groups', providerId ?? null], queryFn: () => client.getGroups(providerId) }),
     regionSettings: queryOptions({ queryKey: ['region-settings'], queryFn: () => client.getRegionSettings() }),
     channels: (query?: ChannelQuery) => queryOptions({ queryKey: ['channels', query ?? null], queryFn: () => client.getChannels(query) }),
     programmes: (query?: ProgrammeQuery) => queryOptions({ queryKey: ['programmes', query ?? null], queryFn: () => client.getProgrammes(query) }),

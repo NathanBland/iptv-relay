@@ -576,8 +576,8 @@ export class FetchIptvApiClient implements IptvApiClient {
     }
   }
 
-  async getGroups(): Promise<Group[]> {
-    return this.request(API_PATHS.groups, (value) => asObjectArray<Group>(value, 'Groups response'))
+  async getGroups(providerId?: string): Promise<Group[]> {
+    return this.request(`${API_PATHS.groups}${buildQueryString({ providerId })}`, (value) => asObjectArray<Group>(value, 'Groups response'))
   }
 
   async getRegionSettings(): Promise<RegionSettingsResponse> {
@@ -599,7 +599,7 @@ export class FetchIptvApiClient implements IptvApiClient {
   }
 
   async getChannels(query?: ChannelQuery): Promise<ChannelPage> {
-    const qs = buildQueryString({ search: query?.search, group: query?.group, enabled: query?.enabled, limit: query?.limit, offset: query?.offset })
+    const qs = buildQueryString({ search: query?.search, group: query?.group, enabled: query?.enabled, providerId: query?.providerId, limit: query?.limit, offset: query?.offset })
     return this.request(`${API_PATHS.channels}${qs}`, (value) => asPage<Channel>(value, 'Channels response'))
   }
 
@@ -621,22 +621,22 @@ export class FetchIptvApiClient implements IptvApiClient {
     })
   }
 
-  async setGroupEnabled(groupName: string, enabled: boolean): Promise<SaveResult> {
+  async setGroupEnabled(groupName: string, enabled: boolean, providerId?: string): Promise<SaveResult> {
     return this.request(`${API_PATHS.groups}/${encodeURIComponent(groupName)}/enabled`, (value) => asObject<SaveResult>(value, 'Group enabled response'), {
       method: 'PATCH',
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify({ enabled, providerId }),
     })
   }
 
-  async setAllGroupsEnabled(enabled: boolean): Promise<SaveResult> {
+  async setAllGroupsEnabled(enabled: boolean, providerId?: string): Promise<SaveResult> {
     return this.request(`${API_PATHS.groups}/enabled`, (value) => asObject<SaveResult>(value, 'Bulk group enabled response'), {
       method: 'PATCH',
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify({ enabled, providerId }),
     })
   }
 
   async getProgrammes(query?: ProgrammeQuery): Promise<ProgrammePage> {
-    const qs = buildQueryString({ channelId: query?.channelId, search: query?.search, limit: query?.limit, offset: query?.offset })
+    const qs = buildQueryString({ channelId: query?.channelId, search: query?.search, providerId: query?.providerId, limit: query?.limit, offset: query?.offset })
     return this.request(`${API_PATHS.programmes}${qs}`, (value) => asPage<Programme>(value, 'Programmes response'))
   }
 
@@ -657,13 +657,13 @@ export class FetchIptvApiClient implements IptvApiClient {
     })
   }
 
-  async getEpgMappings(reviewStatus?: string, limit?: number, offset?: number): Promise<EpgMappingPage> {
-    const qs = buildQueryString({ reviewStatus, limit, offset })
+  async getEpgMappings(reviewStatus?: string, limit?: number, offset?: number, providerId?: string): Promise<EpgMappingPage> {
+    const qs = buildQueryString({ reviewStatus, limit, offset, providerId })
     return this.request(`/api/v1/epg/mappings${qs}`, (value) => asPage<EpgMapping>(value, 'EPG mappings response'))
   }
 
-  async getUnmappedChannels(search?: string, limit?: number, offset?: number): Promise<UnmappedChannelPage> {
-    const qs = buildQueryString({ search, limit, offset })
+  async getUnmappedChannels(search?: string, limit?: number, offset?: number, providerId?: string): Promise<UnmappedChannelPage> {
+    const qs = buildQueryString({ search, limit, offset, providerId })
     return this.request(`/api/v1/epg/unmapped${qs}`, (value) => asPage<UnmappedChannel>(value, 'Unmapped channels response'))
   }
 

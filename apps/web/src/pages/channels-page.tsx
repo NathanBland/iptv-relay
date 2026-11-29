@@ -16,6 +16,7 @@ import { useMemo, useState } from 'react'
 import { HealthBadge } from '@/components/health-badge'
 import { LoadingPage } from '@/components/loading-page'
 import { PageHeader } from '@/components/page-header'
+import { ProviderFilter } from '@/components/provider-filter'
 import { StreamPreview } from '@/components/stream-preview'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -25,6 +26,7 @@ import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { apiClient } from '@/lib/api/client'
 import { apiQueries } from '@/lib/api/queries'
+import { useProviderFilter } from '@/lib/hooks/use-provider-filter'
 import { useDebouncedValue } from '@/lib/hooks/use-debounced-value'
 import type { Channel, ChannelQuery, IptvApiClient } from '@/lib/api/types'
 import { formatBitrate } from '@/lib/utils'
@@ -110,6 +112,7 @@ export function ChannelNameCell({
 export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient }) {
   const [searchInput, setSearchInput] = useState('')
   const [groupFilter, setGroupFilter] = useState('')
+  const [providerId, setProviderId] = useProviderFilter()
   const [enabledFilter, setEnabledFilter] = useState<string>('')
   const [page, setPage] = useState(0)
   const debouncedSearch = useDebouncedValue(searchInput, 300)
@@ -119,6 +122,7 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
     offset: page * PAGE_SIZE,
     ...(debouncedSearch ? { search: debouncedSearch } : {}),
     ...(groupFilter ? { group: groupFilter } : {}),
+    ...(providerId ? { providerId } : {}),
     ...(enabledFilter === 'enabled' ? { enabled: true } : {}),
     ...(enabledFilter === 'disabled' ? { enabled: false } : {}),
   }
@@ -126,7 +130,7 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
     ...apiQueries(client).channels(channelQuery),
     placeholderData: keepPreviousData,
   })
-  const groupsQuery = useQuery({ ...apiQueries(client).groups })
+  const groupsQuery = useQuery({ ...apiQueries(client).groups(providerId || undefined) })
   const channels = query.data?.items ?? []
   const total = query.data?.total ?? 0
   const pageCount = Math.ceil(total / PAGE_SIZE)
@@ -153,7 +157,7 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
 
   const groupToggle = useMutation({
     mutationFn: ({ groupName, enabled }: { groupName: string; enabled: boolean }) =>
-      client.setGroupEnabled(groupName, enabled),
+      client.setGroupEnabled(groupName, enabled, providerId || undefined),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['channels'] })
       queryClient.invalidateQueries({ queryKey: ['groups'] })
@@ -235,6 +239,7 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
               <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-3 size-4 text-slate-500" />
               <Input className="pl-9" value={searchInput} onChange={(event) => { setSearchInput(event.target.value); setPage(0) }} placeholder="Search by channel or group" />
             </label>
+            <ProviderFilter client={client} value={providerId} onChange={(value) => { setProviderId(value); setGroupFilter(''); setPage(0) }} />
             <div className="sm:w-64">
               <Combobox
                 ariaLabel="Filter by group"

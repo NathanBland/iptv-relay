@@ -2,6 +2,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { CalendarClock, Search, Tv } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { PageHeader } from '@/components/page-header'
+import { ProviderFilter } from '@/components/provider-filter'
 import { LoadingPage } from '@/components/loading-page'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
@@ -9,15 +10,18 @@ import { Input } from '@/components/ui/input'
 import { apiClient } from '@/lib/api/client'
 import { apiQueries } from '@/lib/api/queries'
 import { useDebouncedValue } from '@/lib/hooks/use-debounced-value'
+import { useProviderFilter } from '@/lib/hooks/use-provider-filter'
 import { formatProgrammeTime, partitionProgrammesAt } from '@/lib/programmes'
 import type { IptvApiClient } from '@/lib/api/types'
 
 export function TvGuidePage({ client = apiClient }: { client?: IptvApiClient }) {
   const [searchInput, setSearchInput] = useState('')
   const debouncedSearch = useDebouncedValue(searchInput, 300)
+  const [providerId, setProviderId] = useProviderFilter()
   const programmeQuery = {
     limit: 200,
     ...(debouncedSearch ? { search: debouncedSearch } : {}),
+    ...(providerId ? { providerId } : {}),
   }
   const query = useQuery({
     ...apiQueries(client).programmes(programmeQuery),
@@ -25,7 +29,7 @@ export function TvGuidePage({ client = apiClient }: { client?: IptvApiClient }) 
   })
   const regionQuery = useQuery(apiQueries(client).regionSettings)
   const enabledChannelsQuery = useQuery({
-    ...apiQueries(client).channels({ enabled: true, limit: 500 }),
+    ...apiQueries(client).channels({ enabled: true, limit: 500, ...(providerId ? { providerId } : {}) }),
   })
   const programmes = query.data?.items ?? []
   const total = query.data?.total ?? 0
@@ -57,6 +61,7 @@ export function TvGuidePage({ client = apiClient }: { client?: IptvApiClient }) 
               <Search aria-hidden="true" className="absolute left-3 top-3 size-4 text-slate-500" />
               <Input className="pl-9" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="Search channel or programme" />
             </label>
+            <ProviderFilter client={client} value={providerId} onChange={setProviderId} />
             <Badge tone="success">{total.toLocaleString()} programmes</Badge>
           </CardHeader>
           <CardContent className="space-y-6 p-0">
