@@ -1908,6 +1908,143 @@ async fn reconcile_epg_mappings_by_channel_alias() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
+async fn reconcile_epg_mappings_tolerates_aliases_with_the_same_normalized_name() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let catalog = CatalogRepository::new(pool.clone());
+
+    let account_id = uuid::Uuid::now_v7();
+    let snapshot_id = uuid::Uuid::now_v7();
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO provider_accounts (id, name, source_type, base_url_template) VALUES ($1, 'Duplicate alias account', 'm3u', 'https://provider.test/')",
+    )
+    .bind(account_id)
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO source_snapshots (id, provider_account_id, kind, status, checksum_sha256, byte_count, record_count) VALUES ($1, $2, 'm3u', 'active', $3, 1, 2)",
+    )
+    .bind(snapshot_id)
+    .bind(account_id)
+    .bind(snapshot_id.to_string())
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    for (key, name, number) in [
+        ("arena-prime", "Arena Prime", "300"),
+        ("harbor-net", "Harbor Net", "301"),
+    ] {
+        sqlx::query(
+            "INSERT INTO provider_streams (id, snapshot_id, provider_account_id, stable_key, name, tvg_id, channel_number, url_template, attributes, directives, supported) VALUES ($1, $2, $3, $4, $5, NULL, $6, 'https://provider.test/stream', '{}'::jsonb, '[]'::jsonb, true)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(snapshot_id)
+        .bind(account_id)
+        .bind(key)
+        .bind(name)
+        .bind(number)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    }
+    transaction.commit().await.unwrap();
+    catalog
+        .reconcile_provider_account(account_id)
+        .await
+        .unwrap();
+
+    let epg_source_id = uuid::Uuid::now_v7();
+    let epg_snapshot_id = uuid::Uuid::now_v7();
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO epg_sources (id, name, url_template, enabled) VALUES ($1, 'Duplicate alias guide', 'https://guide.test/g.xml', true)")
+        .bind(epg_source_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO source_snapshots (id, epg_source_id, kind, status, checksum_sha256, byte_count, record_count) VALUES ($1, $2, 'xmltv', 'active', $3, 1, 3)")
+        .bind(epg_snapshot_id)
+        .bind(epg_source_id)
+        .bind(epg_snapshot_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    for (xmltv_id, name) in [
+        ("stadium-one.us", "Stadium One"),
+        ("stadium-two.us", "Stadium Two"),
+        ("coast-one.us", "Coast One"),
+    ] {
+        sqlx::query("INSERT INTO epg_channels (id, source_snapshot_id, epg_source_id, xmltv_id, display_names) VALUES ($1, $2, $3, $4, $5)")
+            .bind(uuid::Uuid::now_v7())
+            .bind(epg_snapshot_id)
+            .bind(epg_source_id)
+            .bind(xmltv_id)
+            .bind(json!([{"value": name}]))
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+    }
+    transaction.commit().await.unwrap();
+
+    // Each pair of aliases normalizes to one channel name. The Arena Prime
+    // pair points to two EPG channels. The Harbor Net pair points to one.
+    for (alias, canonical_name) in [
+        ("Arena Prime", "Stadium One"),
+        ("Arena Prime HD", "Stadium Two"),
+        ("Harbor Net", "Coast One"),
+        ("Harbor Net HD", "Coast One HD"),
+    ] {
+        catalog
+            .create_channel_alias(&iptv_persistence::CreateChannelAliasInput {
+                canonical_name: canonical_name.to_owned(),
+                alias: alias.to_owned(),
+                country: None,
+                category: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    catalog
+        .reconcile_epg_mappings()
+        .await
+        .expect("duplicate normalized aliases must not fail reconciliation");
+
+    let mappings = catalog.list_epg_mappings(None, 100, 0, None).await.unwrap();
+    let alias_method = |channel_name: &str| {
+        mappings
+            .items
+            .iter()
+            .find(|mapping| mapping.channel_name == channel_name)
+            .map(|mapping| mapping.method.clone())
+    };
+    assert_eq!(
+        alias_method("Harbor Net").as_deref(),
+        Some("alias"),
+        "aliases that agree on one EPG channel should map the channel"
+    );
+    assert_ne!(
+        alias_method("Arena Prime").as_deref(),
+        Some("alias"),
+        "aliases that disagree should not apply an alias mapping"
+    );
+
+    // A second run must also succeed.
+    catalog.reconcile_epg_mappings().await.unwrap();
+
+    drop(catalog);
+    drop(pool);
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn reconcile_epg_mappings_by_normalized_name() {
     let Some(database_url) = database_url() else {
         eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
