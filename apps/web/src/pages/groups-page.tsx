@@ -8,13 +8,16 @@ import { RegionFilter } from '@/components/region-filter'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { Combobox } from '@/components/ui/combobox'
 import { Input } from '@/components/ui/input'
 import { apiClient } from '@/lib/api/client'
 import { apiQueries } from '@/lib/api/queries'
 import { useProviderFilter } from '@/lib/hooks/use-provider-filter'
 import type { Group, IptvApiClient } from '@/lib/api/types'
 
-function groupStatus(group: Group): 'all-enabled' | 'all-disabled' | 'partial' {
+type GroupStatus = 'all-enabled' | 'all-disabled' | 'partial'
+
+function groupStatus(group: Group): GroupStatus {
   if (group.enabledCount === 0) return 'all-disabled'
   if (group.enabledCount === group.channelCount) return 'all-enabled'
   return 'partial'
@@ -104,6 +107,7 @@ function GroupCard({
 export function GroupsPage({ client = apiClient }: { client?: IptvApiClient }) {
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<GroupStatus | ''>('')
   const [providerId, setProviderId] = useProviderFilter()
   const [pendingGroup, setPendingGroup] = useState<string | null>(null)
   const [pendingDirection, setPendingDirection] = useState<'enable' | 'disable' | null>(null)
@@ -143,9 +147,18 @@ export function GroupsPage({ client = apiClient }: { client?: IptvApiClient }) {
 
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase()
-    if (!term) return groupsQuery.data ?? []
-    return (groupsQuery.data ?? []).filter((group) => group.name.toLowerCase().includes(term))
-  }, [groupsQuery.data, search])
+    return (groupsQuery.data ?? []).filter(
+      (group) =>
+        (!term || group.name.toLowerCase().includes(term)) &&
+        (!statusFilter || groupStatus(group) === statusFilter),
+    )
+  }, [groupsQuery.data, search, statusFilter])
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<GroupStatus, number> = { 'all-enabled': 0, 'all-disabled': 0, partial: 0 }
+    for (const group of groupsQuery.data ?? []) counts[groupStatus(group)] += 1
+    return counts
+  }, [groupsQuery.data])
 
   if (!groupsQuery.data) return <LoadingPage label="channel groups" />
 
@@ -173,6 +186,22 @@ export function GroupsPage({ client = apiClient }: { client?: IptvApiClient }) {
             />
           </label>
           <ProviderFilter client={client} value={providerId} onChange={setProviderId} />
+          <div className="sm:w-48">
+            <Combobox
+              ariaLabel="Filter by group state"
+              placeholder="All states"
+              searchPlaceholder="Search states…"
+              emptyText="No states found."
+              value={statusFilter}
+              onChange={(value) => setStatusFilter(value as GroupStatus | '')}
+              items={[
+                { value: '', label: 'All states' },
+                { value: 'all-enabled', label: 'Enabled', hint: `${statusCounts['all-enabled'].toLocaleString()} groups` },
+                { value: 'partial', label: 'Partially enabled', hint: `${statusCounts.partial.toLocaleString()} groups` },
+                { value: 'all-disabled', label: 'Disabled', hint: `${statusCounts['all-disabled'].toLocaleString()} groups` },
+              ]}
+            />
+          </div>
           <div className="flex items-center gap-2">
             <Button
               variant="secondary"
@@ -208,7 +237,7 @@ export function GroupsPage({ client = apiClient }: { client?: IptvApiClient }) {
         {filtered.length === 0 ? (
           <Card>
             <CardContent className="py-8 text-center text-sm text-slate-500">
-              {search ? 'No groups match your search.' : 'No channel groups found.'}
+              {search || statusFilter ? 'No groups match your filters.' : 'No channel groups found.'}
             </CardContent>
           </Card>
         ) : (
