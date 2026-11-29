@@ -70,6 +70,7 @@ describe('stream preview', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Stop' }))
     expect(screen.getByText('Stopped')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Resume' }))
+    fireEvent.playing(view.container.querySelector('video')!)
     expect(await screen.findByText('Live')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Close' }))
     expect(onClose).toHaveBeenCalledOnce()
@@ -105,6 +106,30 @@ describe('stream preview', () => {
     player.load.mockImplementationOnce(() => { throw new Error('resume') })
     await userEvent.click(screen.getByRole('button', { name: 'Resume' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Failed to resume playback.')
+  })
+
+  it('asks for a tap when the browser blocks autoplay', async () => {
+    mpegts.supported = true
+    player.load.mockImplementation(() => undefined)
+    player.play.mockImplementationOnce(() => Promise.reject(new DOMException('play() needs a user gesture', 'NotAllowedError')))
+    const client = new MockIptvApiClient()
+    const view = render(<StreamPreview channelId="five" channelName="Five" client={client} onClose={vi.fn()} />)
+    expect(await screen.findByText(/Tap play on the video/)).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    const video = view.container.querySelector('video')!
+    expect(video.muted).toBe(true)
+    fireEvent.playing(video)
+    expect(await screen.findByText('Live')).toBeInTheDocument()
+    expect(screen.queryByText(/Tap play on the video/)).not.toBeInTheDocument()
+  })
+
+  it('names the browser error when playback cannot start', async () => {
+    mpegts.supported = true
+    player.load.mockImplementation(() => undefined)
+    player.play.mockImplementationOnce(() => Promise.reject(new DOMException('No supported source', 'NotSupportedError')))
+    const client = new MockIptvApiClient()
+    render(<StreamPreview channelId="six" channelName="Six" client={client} onClose={vi.fn()} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('NotSupportedError: No supported source')
   })
 
   it('reports a generic message for non-Error preview failures', async () => {

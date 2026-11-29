@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import mpegts from 'mpegts.js'
 import { AlertCircle, Loader2, Play, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -12,10 +12,39 @@ interface StreamPreviewProps {
   onClose: () => void
 }
 
+type PreviewStatus = 'loading' | 'ready' | 'playing' | 'error' | 'stopped'
+
+/**
+ * Describes a rejected `HTMLMediaElement.play()` call.
+ * Returns `null` when the browser blocked autoplay, because a tap on the native play control can still start playback.
+ */
+function describePlayRejection(reason: unknown): string | null {
+  const name = reason instanceof DOMException || reason instanceof Error ? reason.name : ''
+  if (name === 'NotAllowedError') return null
+  const detail = reason instanceof Error || reason instanceof DOMException ? reason.message : ''
+  if (name && detail) return `The browser could not start live playback (${name}: ${detail}).`
+  if (name) return `The browser could not start live playback (${name}).`
+  return 'The browser could not start live playback.'
+}
+
+function applyPlayRejection(
+  reason: unknown,
+  setStatus: Dispatch<SetStateAction<PreviewStatus>>,
+  setError: Dispatch<SetStateAction<string>>,
+) {
+  const message = describePlayRejection(reason)
+  if (message === null) {
+    setStatus((current) => (current === 'playing' ? current : 'ready'))
+    return
+  }
+  setStatus('error')
+  setError(message)
+}
+
 export function StreamPreview({ channelId, channelName, client, onClose }: StreamPreviewProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const playerRef = useRef<ReturnType<typeof mpegts.createPlayer> | null>(null)
-  const [status, setStatus] = useState<'loading' | 'playing' | 'error' | 'stopped'>('loading')
+  const [status, setStatus] = useState<PreviewStatus>('loading')
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -36,6 +65,10 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
 
         const video = videoRef.current
         if (!video) return
+
+        // Mobile browsers allow autoplay only for muted media. Set the property directly so that the policy check sees it.
+        video.muted = true
+        video.defaultMuted = true
 
         const handlePlaying = () => setStatus('playing')
         const handleMediaError = () => {
@@ -69,11 +102,8 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
 
         player.attachMediaElement(video)
         player.load()
-        void Promise.resolve(player.play()).catch(() => {
-          if (!cancelled) {
-            setStatus('error')
-            setError('The browser could not start live playback.')
-          }
+        void Promise.resolve(player.play()).catch((reason: unknown) => {
+          if (!cancelled) applyPlayRejection(reason, setStatus, setError)
         })
         playerRef.current = player
       } catch (err) {
@@ -119,8 +149,8 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
     if (player && video) {
       try {
         player.load()
-        player.play()
-        setStatus('playing')
+        setStatus('loading')
+        void Promise.resolve(player.play()).catch((reason: unknown) => applyPlayRejection(reason, setStatus, setError))
       } catch {
         setStatus('error')
         setError('Failed to resume playback.')
@@ -135,11 +165,12 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
           <p className="text-sm font-semibold text-white">Preview: {channelName}</p>
           {status === 'loading' && <Loader2 aria-hidden="true" className="size-4 animate-spin text-ocean-400" />}
           {status === 'playing' && <span className="text-xs text-emerald-400">Live</span>}
+          {status === 'ready' && <span className="text-xs text-slate-400">Ready</span>}
           {status === 'error' && <AlertCircle aria-hidden="true" className="size-4 text-rose-400" />}
           {status === 'stopped' && <span className="text-xs text-slate-500">Stopped</span>}
         </div>
         <div className="flex gap-2">
-          {status === 'playing' && (
+          {(status === 'playing' || status === 'ready') && (
             <Button variant="ghost" size="sm" onClick={handleStop}>
               <Square aria-hidden="true" className="size-4" /> Stop
             </Button>
@@ -160,6 +191,11 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
           <div role="alert" className="p-4 text-sm text-rose-300">
             {error}
           </div>
+        )}
+        {status === 'ready' && (
+          <p className="p-4 text-sm text-slate-300">
+            Your browser blocked autoplay. Tap play on the video to start the preview.
+          </p>
         )}
         {status === 'loading' && (
           <div className="flex items-center justify-center p-8 text-sm text-slate-500">
