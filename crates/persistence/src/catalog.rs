@@ -1355,17 +1355,37 @@ impl CatalogRepository {
                     SELECT 1 FROM channel_epg_mappings cem WHERE cem.channel_id = c.id
                   )
                   AND normalize_channel_name(c.name) <> ''
+            ),
+            -- More than one alias can normalize to the same channel name.
+            -- Apply an alias only when all of its targets agree on one EPG
+            -- channel, and write one row for each channel.
+            alias_targets AS (
+                SELECT am.channel_id, am.channel_norm, am.canonical,
+                       uen.epg_channel_id, uen.norm AS epg_norm
+                FROM alias_matchable am
+                JOIN unique_epg_names uen ON uen.norm = normalize_channel_name(am.canonical)
+            ),
+            unambiguous_alias_targets AS (
+                SELECT DISTINCT ON (at.channel_id)
+                       at.channel_id, at.channel_norm, at.canonical,
+                       at.epg_channel_id, at.epg_norm
+                FROM alias_targets at
+                WHERE at.channel_id IN (
+                    SELECT channel_id FROM alias_targets
+                    GROUP BY channel_id
+                    HAVING count(DISTINCT epg_channel_id) = 1
+                )
+                ORDER BY at.channel_id, at.canonical
             )
             INSERT INTO channel_epg_mappings
                 (channel_id, epg_channel_id, method, confidence, evidence,
                  review_status, revision)
-            SELECT am.channel_id, uen.epg_channel_id, 'alias', 0.85,
+            SELECT uat.channel_id, uat.epg_channel_id, 'alias', 0.85,
                    jsonb_build_object('match', 'channel-alias',
-                                      'channel_name', am.channel_norm,
-                                      'canonical_name', am.canonical,
-                                      'epg_name', uen.norm), 'applied', 1
-            FROM alias_matchable am
-            JOIN unique_epg_names uen ON uen.norm = normalize_channel_name(am.canonical)
+                                      'channel_name', uat.channel_norm,
+                                      'canonical_name', uat.canonical,
+                                      'epg_name', uat.epg_norm), 'applied', 1
+            FROM unambiguous_alias_targets uat
             ON CONFLICT (channel_id) DO UPDATE SET
                 epg_channel_id = EXCLUDED.epg_channel_id,
                 method = EXCLUDED.method,

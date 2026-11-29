@@ -2487,6 +2487,15 @@ impl PostRefreshCatalog for CatalogRepository {
     }
 }
 
+fn catalog_stage_error(
+    source_id: Uuid,
+    stage: &'static str,
+    error: &iptv_persistence::PersistenceError,
+) -> RefreshError {
+    warn!(source_id = %source_id, stage, error = %error, "post-refresh catalog stage failed");
+    RefreshError::Catalog
+}
+
 async fn run_post_refresh_catalog<C: PostRefreshCatalog>(
     source_kind: SourceKind,
     source_id: Uuid,
@@ -2502,7 +2511,9 @@ async fn run_post_refresh_catalog<C: PostRefreshCatalog>(
             let channel_stats = catalog
                 .reconcile_provider_account_with_progress(source_id, provider_progress, batch_size)
                 .await
-                .map_err(|_| RefreshError::Catalog)?;
+                .map_err(|error| {
+                    catalog_stage_error(source_id, "provider channel reconciliation", &error)
+                })?;
             checkpoint_reconciliation(
                 control,
                 result,
@@ -2510,10 +2521,9 @@ async fn run_post_refresh_catalog<C: PostRefreshCatalog>(
                 u64::try_from(channel_stats.channels.max(0)).unwrap_or(u64::MAX),
             )
             .await?;
-            let mapping_stats = catalog
-                .reconcile_epg_mappings()
-                .await
-                .map_err(|_| RefreshError::Catalog)?;
+            let mapping_stats = catalog.reconcile_epg_mappings().await.map_err(|error| {
+                catalog_stage_error(source_id, "EPG mapping reconciliation", &error)
+            })?;
             checkpoint_reconciliation(
                 control,
                 result,
@@ -2524,15 +2534,14 @@ async fn run_post_refresh_catalog<C: PostRefreshCatalog>(
             let event_count = catalog
                 .scan_all_event_channels()
                 .await
-                .map_err(|_| RefreshError::Catalog)?;
+                .map_err(|error| catalog_stage_error(source_id, "event channel scan", &error))?;
             checkpoint_reconciliation(control, result, "reconciling-complete", event_count).await?;
         }
         SourceKind::Xmltv => {
             checkpoint_reconciliation(control, result, "reconciling-epg", 0).await?;
-            let mapping_stats = catalog
-                .reconcile_epg_mappings()
-                .await
-                .map_err(|_| RefreshError::Catalog)?;
+            let mapping_stats = catalog.reconcile_epg_mappings().await.map_err(|error| {
+                catalog_stage_error(source_id, "EPG mapping reconciliation", &error)
+            })?;
             checkpoint_reconciliation(
                 control,
                 result,
