@@ -204,6 +204,7 @@ Returns a JSON array:
     "id": "channel-1",
     "number": "2.1",
     "name": "KWGN Denver",
+    "providers": ["Denver provider"],
     "group": "Denver locals",
     "tvgId": "KWGN-DT.us",
     "streams": 3,

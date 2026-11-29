@@ -8086,6 +8086,23 @@ async fn provider_filter_limits_channels_groups_and_group_changes() {
         .unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(page.items[0].id, linked);
+    let account_name: String =
+        sqlx::query_scalar("SELECT name FROM provider_accounts WHERE id = $1")
+            .bind(account_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(page.items[0].provider_names, vec![account_name]);
+
+    let all = catalog
+        .list_channels(iptv_persistence::ChannelQuery {
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let unlinked = all.items.iter().find(|row| row.id == other).unwrap();
+    assert!(unlinked.provider_names.is_empty());
 
     let unknown = catalog
         .list_channels(iptv_persistence::ChannelQuery {

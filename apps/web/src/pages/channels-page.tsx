@@ -174,6 +174,16 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
         onRename={(channelId, nameOverride) => channelRename.mutate({ channelId, nameOverride })}
       />
     ) }),
+    columnHelper.accessor((channel) => channel.providers.join(', '), {
+      id: 'providers',
+      header: 'Provider',
+      cell: (info) => {
+        const providers = info.row.original.providers
+        return providers.length === 0
+          ? <span className="text-slate-500">None</span>
+          : <div className="flex flex-wrap gap-1">{providers.map((provider) => <Badge key={provider}>{provider}</Badge>)}</div>
+      },
+    }),
     columnHelper.accessor('group', { header: 'Group', cell: (info) => <Badge>{info.getValue()}</Badge> }),
     columnHelper.accessor('streams', { header: 'Streams', cell: (info) => `${info.getValue()} alternates` }),
     columnHelper.accessor('primaryCodec', { header: 'Primary', cell: (info) => <div><p>{info.getValue()}</p><p className="text-xs text-slate-500">{formatBitrate(info.row.original.bitrateKbps)}</p></div> }),

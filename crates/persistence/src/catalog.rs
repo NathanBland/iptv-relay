@@ -1924,7 +1924,8 @@ impl CatalogRepository {
                 c.logo_url,
                 c.enabled,
                 coalesce(cs.stream_count, 0) AS stream_count,
-                coalesce(m.epg_mapped, false) AS epg_mapped
+                coalesce(m.epg_mapped, false) AS epg_mapped,
+                coalesce(cp.provider_names, ARRAY[]::text[]) AS provider_names
             FROM page_ids
             JOIN channels c ON c.id = page_ids.id
             LEFT JOIN LATERAL (
@@ -1946,6 +1947,15 @@ impl CatalogRepository {
                 FROM channel_epg_mappings
                 WHERE channel_id IN (SELECT id FROM page_ids)
             ) m ON m.channel_id = c.id
+            LEFT JOIN (
+                SELECT pcs.channel_id,
+                       array_agg(DISTINCT pa.name ORDER BY pa.name) AS provider_names
+                FROM channel_streams pcs
+                JOIN provider_streams pps ON pps.id = pcs.provider_stream_id
+                JOIN provider_accounts pa ON pa.id = pps.provider_account_id
+                WHERE pcs.channel_id IN (SELECT id FROM page_ids)
+                GROUP BY pcs.channel_id
+            ) cp ON cp.channel_id = c.id
             ORDER BY c.channel_number, c.id
             ",
         )
@@ -4636,6 +4646,10 @@ pub struct ChannelRow {
     pub enabled: bool,
     pub stream_count: i64,
     pub epg_mapped: bool,
+    /// Names of the provider accounts that supply the channel streams, in
+    /// alphabetical order. Set only by `list_channels`.
+    #[sqlx(default)]
+    pub provider_names: Vec<String>,
     /// Video codec of the primary stream. Set only by `list_enabled_channels_for_output_profile`.
     #[sqlx(default)]
     pub video_codec: Option<String>,

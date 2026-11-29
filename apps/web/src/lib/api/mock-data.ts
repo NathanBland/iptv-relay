@@ -101,6 +101,7 @@ export const mockChannels: Channel[] = channelSeeds.map(
     providerName: name,
     outputName: name,
     nameOverride: null,
+    providers: ['Mock provider'],
     group,
     tvgId,
     streams: index % 3 === 0 ? 3 : 2,

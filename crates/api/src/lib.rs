@@ -580,6 +580,8 @@ struct ChannelResponse {
     output_name: String,
     /// Operator override. Null when none is set.
     name_override: Option<String>,
+    /// Names of the providers that supply the channel streams.
+    providers: Vec<String>,
     group: String,
     tvg_id: String,
     streams: usize,
@@ -4454,6 +4456,7 @@ async fn list_channels(
                 provider_name: channel.name.clone(),
                 output_name: channel.name.clone(),
                 name_override: None,
+                providers: Vec::new(),
                 group: channel
                     .group
                     .clone()
@@ -4491,6 +4494,7 @@ fn channel_response_from_row(row: &iptv_persistence::ChannelRow) -> ChannelRespo
         provider_name: row.provider_name.clone(),
         output_name: row.output_name.clone(),
         name_override: row.name_override.clone(),
+        providers: row.provider_names.clone(),
         group: row.group_name.clone(),
         tvg_id: row.channel_number.clone(),
         streams: usize::try_from(row.stream_count).unwrap_or(usize::MAX),
@@ -15025,6 +15029,7 @@ mod tests {
             provider_name: "Channel".to_owned(),
             output_name: "Channel".to_owned(),
             name_override: None,
+            providers: vec!["Provider".to_owned()],
             name: "Channel".to_owned(),
             group: "Group".to_owned(),
             tvg_id: "tvg".to_owned(),
