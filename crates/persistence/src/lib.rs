@@ -859,6 +859,8 @@ pub struct DueSource {
 pub struct XtreamShortEpgStream {
     pub stream_id: i64,
     pub channel_id: String,
+    /// Selection tier. Tier 0 backs an enabled channel. Tier 1 does not.
+    pub tier: i16,
 }
 
 #[derive(Debug, FromRow)]
@@ -1348,8 +1350,15 @@ impl SourceRepository {
 
     /// Selects active Xtream streams for one bounded short EPG job.
     ///
-    /// The effective shared-pool or account capacity limits the selection.
-    /// The caller must set a small `requested_limit` for its request policy.
+    /// The selection orders streams by tier and then by stream identifier.
+    /// Tier 0 holds streams that back an enabled channel. Tier 1 holds all
+    /// other supported streams. The selection starts after the saved cursor.
+    /// When the end of the list is reached, the selection wraps to the start.
+    /// This lets repeated jobs cover every eligible stream.
+    ///
+    /// The caller must set a small `requested_limit`. The job requests the
+    /// streams one at a time, so the connection limit of the account does not
+    /// reduce the selection.
     ///
     /// # Errors
     ///
@@ -1361,45 +1370,194 @@ impl SourceRepository {
         requested_limit: i64,
     ) -> Result<Vec<XtreamShortEpgStream>, PersistenceError> {
         let limit = requested_limit.clamp(1, 64);
-        // PostgreSQL rejects bind parameters inside a LIMIT expression that
-        // is wrapped in a function call. Compute the effective capacity in a
-        // CTE so the LIMIT clause references a materialized scalar value.
-        let rows = sqlx::query_as::<_, XtreamShortEpgStream>(
+        let cursor: Option<(Option<i16>, Option<i64>)> = sqlx::query_as(
+            "SELECT short_epg_cursor_tier, short_epg_cursor_stream_id \
+             FROM provider_accounts WHERE id = $1",
+        )
+        .bind(source_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let (tier, stream_id) = match cursor {
+            Some((Some(tier), Some(stream_id))) => (tier, stream_id),
+            _ => (-1, -1),
+        };
+        let mut streams = self
+            .select_short_epg_streams(source_id, tier, stream_id, ">", limit)
+            .await?;
+        let missing = limit - i64::try_from(streams.len()).unwrap_or(limit);
+        if missing > 0 && (tier, stream_id) != (-1, -1) {
+            let wrapped = self
+                .select_short_epg_streams(source_id, tier, stream_id, "<=", missing)
+                .await?;
+            streams.extend(wrapped);
+        }
+        Ok(streams)
+    }
+
+    async fn select_short_epg_streams(
+        &self,
+        source_id: Uuid,
+        cursor_tier: i16,
+        cursor_stream_id: i64,
+        comparison: &str,
+        limit: i64,
+    ) -> Result<Vec<XtreamShortEpgStream>, PersistenceError> {
+        debug_assert!(matches!(comparison, ">" | "<="));
+        let sql = format!(
             r"
-            WITH capacity AS (
-                SELECT least(
-                    $2::bigint,
-                    coalesce(cp.max_connections, pa.max_connections)::bigint
-                ) AS effective_limit
+            WITH eligible AS (
+                SELECT ps.provider_stream_id::bigint AS stream_id,
+                       coalesce(nullif(ps.tvg_id, ''), ps.provider_stream_id) AS channel_id,
+                       (CASE WHEN EXISTS (
+                            SELECT 1
+                            FROM channel_streams cs
+                            JOIN channels c ON c.id = cs.channel_id
+                            WHERE cs.provider_stream_id = ps.id AND c.enabled
+                        ) THEN 0 ELSE 1 END)::smallint AS tier
                 FROM provider_accounts pa
-                LEFT JOIN connection_pools cp ON cp.id = pa.connection_pool_id
+                JOIN source_snapshots ss
+                  ON ss.provider_account_id = pa.id
+                 AND ss.kind = 'xtream'
+                 AND ss.status = 'active'
+                JOIN provider_streams ps
+                  ON ps.snapshot_id = ss.id
+                 AND ps.provider_account_id = pa.id
                 WHERE pa.id = $1
+                  AND pa.source_type = 'xtream'
+                  AND pa.enabled
+                  AND ps.supported
+                  AND ps.provider_stream_id ~ '^[0-9]{{1,18}}$'
             )
-            SELECT ps.provider_stream_id::bigint AS stream_id,
-                   coalesce(nullif(ps.tvg_id, ''), ps.provider_stream_id) AS channel_id
-            FROM provider_accounts pa
-            JOIN source_snapshots ss
-              ON ss.provider_account_id = pa.id
-             AND ss.kind = 'xtream'
-             AND ss.status = 'active'
-            JOIN provider_streams ps
-              ON ps.snapshot_id = ss.id
-             AND ps.provider_account_id = pa.id
-            CROSS JOIN capacity
-            WHERE pa.id = $1
-              AND pa.source_type = 'xtream'
-              AND pa.enabled
-              AND ps.supported
-              AND ps.provider_stream_id ~ '^[0-9]+$'
-            ORDER BY ps.channel_number NULLS LAST, ps.provider_stream_id
-            LIMIT (SELECT effective_limit FROM capacity)
+            SELECT stream_id, channel_id, tier
+            FROM eligible
+            WHERE (tier, stream_id) {comparison} ($2::smallint, $3::bigint)
+            ORDER BY tier, stream_id
+            LIMIT $4
+            "
+        );
+        let rows = sqlx::query_as::<_, XtreamShortEpgStream>(&sql)
+            .bind(source_id)
+            .bind(cursor_tier)
+            .bind(cursor_stream_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    /// Saves the short EPG cursor after the job covers the given stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::Database`] when the update fails.
+    #[allow(clippy::missing_errors_doc)]
+    pub async fn save_xtream_short_epg_cursor(
+        &self,
+        source_id: Uuid,
+        last: &XtreamShortEpgStream,
+    ) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "UPDATE provider_accounts \
+             SET short_epg_cursor_tier = $2, short_epg_cursor_stream_id = $3 \
+             WHERE id = $1",
+        )
+        .bind(source_id)
+        .bind(last.tier)
+        .bind(last.stream_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Copies current guide data from the previous short EPG snapshot.
+    ///
+    /// Each short EPG job covers only a small batch of streams, and its
+    /// snapshot replaces the previous snapshot. This copy keeps the guide
+    /// data for the streams that are not in the new batch.
+    ///
+    /// The copy includes a channel only when the new snapshot does not have
+    /// that channel. The copy includes only programmes that did not end. A
+    /// programme without a stop time ends six hours after its start.
+    ///
+    /// Returns the number of copied channels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::Database`] when the copy fails.
+    #[allow(clippy::missing_errors_doc)]
+    pub async fn carry_forward_xtream_short_epg(
+        &self,
+        source_id: Uuid,
+        snapshot_id: Uuid,
+    ) -> Result<u64, PersistenceError> {
+        // The CTE that holds new identifiers is used two times, so
+        // PostgreSQL materializes it once. Foreign key checks run at the end
+        // of the statement, after the channel rows exist.
+        let copied: i64 = sqlx::query_scalar(
+            r"
+            WITH previous AS (
+                SELECT id
+                FROM source_snapshots
+                WHERE provider_account_id = $1
+                  AND kind = 'xtream-epg'
+                  AND status = 'superseded'
+                  AND id <> $2
+                ORDER BY activated_at DESC NULLS LAST, fetched_at DESC
+                LIMIT 1
+            ),
+            carried AS MATERIALIZED (
+                SELECT ec.id AS old_id,
+                       gen_random_uuid() AS new_id,
+                       ec.provider_account_id,
+                       ec.epg_source_id,
+                       ec.xmltv_id,
+                       ec.display_names,
+                       ec.icon_urls,
+                       ec.metadata
+                FROM epg_channels ec
+                JOIN previous p ON p.id = ec.source_snapshot_id
+                WHERE NOT EXISTS (
+                        SELECT 1 FROM epg_channels n
+                        WHERE n.source_snapshot_id = $2 AND n.xmltv_id = ec.xmltv_id
+                    )
+                  AND EXISTS (
+                        SELECT 1 FROM programmes pr
+                        WHERE pr.epg_channel_id = ec.id
+                          AND coalesce(pr.stops_at, pr.starts_at + interval '6 hours') > now()
+                    )
+            ),
+            channels AS (
+                INSERT INTO epg_channels (
+                    id, source_snapshot_id, provider_account_id, epg_source_id,
+                    xmltv_id, display_names, icon_urls, metadata
+                )
+                SELECT new_id, $2, provider_account_id, epg_source_id,
+                       xmltv_id, display_names, icon_urls, metadata
+                FROM carried
+                RETURNING 1
+            ),
+            programmes_copied AS (
+                INSERT INTO programmes (
+                    id, source_snapshot_id, epg_channel_id, starts_at, stops_at,
+                    original_start, original_stop, title, subtitle, description,
+                    categories, metadata
+                )
+                SELECT gen_random_uuid(), $2, c.new_id, pr.starts_at, pr.stops_at,
+                       pr.original_start, pr.original_stop, pr.title, pr.subtitle,
+                       pr.description, pr.categories, pr.metadata
+                FROM programmes pr
+                JOIN carried c ON c.old_id = pr.epg_channel_id
+                WHERE coalesce(pr.stops_at, pr.starts_at + interval '6 hours') > now()
+                RETURNING 1
+            )
+            SELECT (SELECT count(*) FROM channels)
             ",
         )
         .bind(source_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
+        .bind(snapshot_id)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(rows)
+        Ok(u64::try_from(copied).unwrap_or(0))
     }
 
     /// Updates configurable fields on a source.

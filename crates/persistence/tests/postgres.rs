@@ -6273,7 +6273,8 @@ async fn enqueue_xtream_short_epg_deduplicates_active_jobs() {
 }
 
 #[tokio::test]
-async fn list_xtream_short_epg_streams_applies_bounded_capacity() {
+#[allow(clippy::too_many_lines)]
+async fn list_xtream_short_epg_streams_prefers_enabled_and_rotates() {
     let Some(database_url) = database_url() else {
         eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
         return;
@@ -6313,49 +6314,107 @@ async fn list_xtream_short_epg_streams_applies_bounded_capacity() {
     }
 
     // Seed two supported numeric streams under an account capacity of one.
+    // The account capacity must not reduce the selection, because the job
+    // requests the streams one at a time.
     seed_xtream_short_epg_streams(&pool, source_id, 1).await;
 
-    // The requested limit is clamped to the effective capacity of one, so
-    // only the first stream (ordered by channel number) is selected.
-    let selected = sources
+    // Without an enabled channel, the order is by stream identifier.
+    let plain = sources
+        .list_xtream_short_epg_streams(source_id, 16)
+        .await
+        .unwrap();
+    assert_eq!(plain.len(), 2, "account capacity must not limit selection");
+    assert_eq!(plain[0].stream_id, 7);
+    assert_eq!(plain[0].channel_id, "worker-epg-7");
+    assert_eq!(plain[1].stream_id, 8);
+    assert_eq!(plain[1].channel_id, "worker-epg-8");
+    assert!(plain.iter().all(|stream| stream.tier == 1));
+
+    // A stream that backs an enabled channel moves to the first tier.
+    let enabled_channel = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO channels (id, channel_number, name, enabled) \
+         VALUES ($1, '9001', 'Enabled channel', true)",
+    )
+    .bind(enabled_channel)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_streams (channel_id, provider_stream_id, priority) \
+         SELECT $1, id, 0 FROM provider_streams \
+         WHERE provider_account_id = $2 AND provider_stream_id = '8'",
+    )
+    .bind(enabled_channel)
+    .bind(source_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ordered = sources
         .list_xtream_short_epg_streams(source_id, 16)
         .await
         .unwrap();
     assert_eq!(
-        selected.len(),
-        1,
-        "selection must obey the account capacity bound"
+        ordered
+            .iter()
+            .map(|s| (s.stream_id, s.tier))
+            .collect::<Vec<_>>(),
+        vec![(8, 0), (7, 1)],
+        "enabled streams must come first"
     );
-    assert_eq!(selected[0].stream_id, 7);
-    assert_eq!(selected[0].channel_id, "worker-epg-7");
 
-    // A requested limit below the capacity is honored and clamped to the
-    // minimum of one, so the selection still returns one stream.
-    let small = sources
+    // A limit of one selects one stream. The cursor moves the next selection.
+    let first = sources
         .list_xtream_short_epg_streams(source_id, 1)
         .await
         .unwrap();
-    assert_eq!(small.len(), 1);
-    assert_eq!(small[0].stream_id, 7);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].stream_id, 8);
+    sources
+        .save_xtream_short_epg_cursor(source_id, &first[0])
+        .await
+        .unwrap();
+    let second = sources
+        .list_xtream_short_epg_streams(source_id, 1)
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].stream_id, 7);
+    sources
+        .save_xtream_short_epg_cursor(source_id, &second[0])
+        .await
+        .unwrap();
 
-    // When the account capacity grows to two, both streams are selected up
-    // to the requested limit.
-    seed_xtream_short_epg_streams(&pool, source_id, 2).await;
-    let both = sources
-        .list_xtream_short_epg_streams(source_id, 16)
+    // At the end of the list, the selection wraps to the start.
+    let wrapped = sources
+        .list_xtream_short_epg_streams(source_id, 1)
+        .await
+        .unwrap();
+    assert_eq!(wrapped.len(), 1);
+    assert_eq!(wrapped[0].stream_id, 8);
+    let wrapped_all = sources
+        .list_xtream_short_epg_streams(source_id, 2)
         .await
         .unwrap();
     assert_eq!(
-        both.len(),
-        2,
-        "selection must return both streams when capacity allows"
+        wrapped_all.iter().map(|s| s.stream_id).collect::<Vec<_>>(),
+        vec![8, 7],
+        "a wrapped selection must not repeat a stream"
     );
-    assert_eq!(both[0].stream_id, 7);
-    assert_eq!(both[1].stream_id, 8);
-    // The channel_id falls back to the provider_stream_id when tvg_id is
-    // empty, so the helper must keep the tvg_id here.
-    assert_eq!(both[0].channel_id, "worker-epg-7");
-    assert_eq!(both[1].channel_id, "worker-epg-8");
+
+    // A cursor in the middle returns the rest and then wraps to the start.
+    sources
+        .save_xtream_short_epg_cursor(source_id, &first[0])
+        .await
+        .unwrap();
+    let rest = sources
+        .list_xtream_short_epg_streams(source_id, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        rest.iter().map(|s| s.stream_id).collect::<Vec<_>>(),
+        vec![7, 8]
+    );
 
     // The selection excludes unsupported streams and non-numeric stream ids.
     sqlx::query(
@@ -6378,6 +6437,140 @@ async fn list_xtream_short_epg_streams_applies_bounded_capacity() {
     assert_eq!(after_disable[0].stream_id, 7);
 
     sources.delete(source_id, "integration-test").await.unwrap();
+    drop(sources);
+    drop(pool);
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
+/// Inserts one short EPG snapshot with one programme for each channel.
+async fn insert_short_epg_snapshot(
+    pool: &sqlx::PgPool,
+    account_id: uuid::Uuid,
+    status: &str,
+    channels: &[(&str, i64)],
+) -> uuid::Uuid {
+    let snapshot_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO source_snapshots \
+         (id, provider_account_id, kind, status, checksum_sha256, byte_count, record_count, activated_at) \
+         VALUES ($1, $2, 'xtream-epg', $3, $4, 1, 1, now())",
+    )
+    .bind(snapshot_id)
+    .bind(account_id)
+    .bind(status)
+    .bind(snapshot_id.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    for (xmltv_id, stop_offset_hours) in channels {
+        let channel_id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO epg_channels (id, source_snapshot_id, provider_account_id, xmltv_id) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(channel_id)
+        .bind(snapshot_id)
+        .bind(account_id)
+        .bind(*xmltv_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO programmes \
+             (id, source_snapshot_id, epg_channel_id, starts_at, stops_at, original_start, title) \
+             VALUES ($1, $2, $3, now() - interval '1 hour', \
+                     now() + make_interval(hours => $4::int), 'start', $5)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(snapshot_id)
+        .bind(channel_id)
+        .bind(i32::try_from(*stop_offset_hours).unwrap())
+        .bind(format!("Show on {xmltv_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    snapshot_id
+}
+
+#[tokio::test]
+async fn carry_forward_xtream_short_epg_keeps_current_guide_data() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let sources = SourceRepository::new(pool.clone(), MasterKey::from_bytes([42_u8; 32]));
+    let suffix = uuid::Uuid::now_v7();
+    let created = sources
+        .create(
+            &NewSource {
+                name: format!("Xtream short EPG carry {suffix}"),
+                kind: SourceKind::Xtream,
+                endpoint: "https://provider.test/player_api.php?username=user&password=secret"
+                    .to_owned(),
+            },
+            "integration-test",
+        )
+        .await
+        .unwrap();
+    let source_id = created.source.id;
+
+    // The previous batch has a current channel, an ended channel, and a
+    // channel that the new batch also covers.
+    insert_short_epg_snapshot(
+        &pool,
+        source_id,
+        "superseded",
+        &[("kept", 2), ("ended", -1), ("refreshed", 2)],
+    )
+    .await;
+    let current = insert_short_epg_snapshot(&pool, source_id, "active", &[("refreshed", 3)]).await;
+
+    let copied = sources
+        .carry_forward_xtream_short_epg(source_id, current)
+        .await
+        .unwrap();
+    assert_eq!(
+        copied, 1,
+        "only the current channel outside the batch is kept"
+    );
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ec.xmltv_id, p.title FROM epg_channels ec \
+         JOIN programmes p ON p.epg_channel_id = ec.id \
+         WHERE ec.source_snapshot_id = $1 AND p.source_snapshot_id = $1 \
+         ORDER BY ec.xmltv_id",
+    )
+    .bind(current)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("kept".to_owned(), "Show on kept".to_owned()),
+            ("refreshed".to_owned(), "Show on refreshed".to_owned()),
+        ]
+    );
+    let refreshed_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM epg_channels WHERE source_snapshot_id = $1 AND xmltv_id = 'refreshed'",
+    )
+    .bind(current)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(refreshed_rows, 1, "the new batch keeps its own channel row");
+
+    // A second call copies nothing, because the snapshot has the channels.
+    let again = sources
+        .carry_forward_xtream_short_epg(source_id, current)
+        .await
+        .unwrap();
+    assert_eq!(again, 0);
+
     drop(sources);
     drop(pool);
     drop(database);

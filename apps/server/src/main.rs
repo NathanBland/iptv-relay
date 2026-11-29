@@ -756,6 +756,16 @@ async fn run_refresh_job(
         Err(RefreshError::Ingest(IngestError::Cancelled)) => {
             info!(job_id = %job.id, "source refresh cancelled");
         }
+        Err(RefreshError::NoGuideRecords) => {
+            if let Err(error) = jobs
+                .heartbeat(job.id, worker_id, &no_guide_records_progress())
+                .await
+            {
+                warn!(job_id = %job.id, error = %error, "failed to report completed progress");
+            }
+            jobs.succeed(job.id, worker_id).await?;
+            warn!(job_id = %job.id, "Xtream short EPG refresh completed without guide records");
+        }
         Err(error) => {
             if jobs.is_cancelled(job.id).await.unwrap_or(false) {
                 info!(job_id = %job.id, "source refresh cancelled");
@@ -1034,6 +1044,17 @@ fn completed_refresh_progress(source_refresh: bool, result: &IngestResult) -> se
         } else {
             "Xtream short EPG refresh completed"
         },
+    })
+}
+
+/// Returns the progress for a short EPG job that found no guide records.
+fn no_guide_records_progress() -> serde_json::Value {
+    serde_json::json!({
+        "stage": "completed",
+        "percent": 100,
+        "bytesDownloaded": 0,
+        "recordsProcessed": 0,
+        "message": "Xtream short EPG refresh found no guide records",
     })
 }
 
@@ -1657,10 +1678,10 @@ async fn run_xtream_short_epg_refresh(
             RefreshError::SourceLoad
         })?;
     if streams.is_empty() {
-        return Err(RefreshError::Ingest(IngestError::EmptySnapshot {
-            format: "Xtream short EPG",
-        }));
+        warn!(source_id = %source.id, "Xtream short EPG has no eligible streams");
+        return Err(RefreshError::NoGuideRecords);
     }
+    let last_stream = streams.last().cloned();
 
     let protector = StreamEndpointProtector {
         master_key: master_key.clone(),
@@ -1672,6 +1693,7 @@ async fn run_xtream_short_epg_refresh(
     let mut downloaded_bytes = 0_u64;
     let mut decoded_bytes = 0_u64;
     let mut checksum = Sha256::new();
+    let requested_streams = streams.len();
     for stream in streams {
         control
             .checkpoint(&IngestProgress {
@@ -1744,10 +1766,20 @@ async fn run_xtream_short_epg_refresh(
         records.extend(document.records);
     }
 
+    // Save the cursor before the empty check. The next job then covers the
+    // next streams, also when this job found no guide records.
+    if let Some(last) = &last_stream
+        && let Err(error) = sources.save_xtream_short_epg_cursor(source.id, last).await
+    {
+        warn!(source_id = %source.id, error = %error, "failed to save Xtream short EPG cursor");
+    }
     if records.is_empty() {
-        return Err(RefreshError::Ingest(IngestError::EmptySnapshot {
-            format: "Xtream short EPG",
-        }));
+        warn!(
+            source_id = %source.id,
+            requested_streams = requested_streams,
+            "Xtream short EPG returned no guide records for the selected streams"
+        );
+        return Err(RefreshError::NoGuideRecords);
     }
 
     let request = IngestRequest {
@@ -1802,6 +1834,18 @@ async fn run_xtream_short_epg_refresh(
         decoded_bytes,
         records: snapshot.record_count,
     };
+    // Each job covers a small batch. Keep the guide data of earlier batches.
+    match sources
+        .carry_forward_xtream_short_epg(source.id, snapshot_id)
+        .await
+    {
+        Ok(channels) => {
+            info!(source_id = %source.id, channels, "Xtream short EPG kept earlier guide data");
+        }
+        Err(error) => {
+            warn!(source_id = %source.id, error = %error, "failed to keep earlier Xtream short EPG guide data");
+        }
+    }
     checkpoint_reconciliation(&control, &result, "reconciling-epg", 0).await?;
     let mapping_stats = catalog.reconcile_epg_mappings().await.map_err(|error| {
         warn!(source_id = %source.id, error = %error, "Xtream short EPG reconciliation failed");
@@ -2614,6 +2658,8 @@ enum RefreshError {
     InvalidEndpoint,
     UnsupportedSource,
     Catalog,
+    /// The short EPG job found no guide records. This is not a failure.
+    NoGuideRecords,
     Ingest(IngestError),
 }
 
@@ -2625,6 +2671,7 @@ impl RefreshError {
             Self::InvalidEndpoint => "source endpoint is invalid",
             Self::UnsupportedSource => "source type is not supported by the refresh worker",
             Self::Catalog => "source catalog reconciliation failed",
+            Self::NoGuideRecords => "Xtream short EPG returned no guide records",
             Self::Ingest(error) => error.persisted_summary(),
         }
     }
@@ -4717,6 +4764,22 @@ mod tests {
             assert_eq!(progress["recordsProcessed"], 100);
             assert_eq!(progress["message"], message);
         }
+    }
+
+    #[test]
+    fn no_guide_records_progress_reports_a_completed_empty_run() {
+        let progress = no_guide_records_progress();
+        assert_eq!(progress["stage"], "completed");
+        assert_eq!(progress["percent"], 100);
+        assert_eq!(progress["recordsProcessed"], 0);
+        assert_eq!(
+            progress["message"],
+            "Xtream short EPG refresh found no guide records"
+        );
+        assert_eq!(
+            RefreshError::NoGuideRecords.persisted_summary(),
+            "Xtream short EPG returned no guide records"
+        );
     }
 
     #[test]
