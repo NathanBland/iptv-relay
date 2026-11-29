@@ -151,7 +151,35 @@ describe('expanded management pages', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Disable all groups' }))
     await waitFor(() => expect(bulk).toHaveBeenCalledWith(false, undefined))
     await userEvent.type(screen.getByPlaceholderText('Search by group name'), 'missing')
-    expect(screen.getByText('No groups match your search.')).toBeInTheDocument()
+    expect(screen.getByText('No groups match your filters.')).toBeInTheDocument()
+  })
+
+  it('filters groups by enabled, partial, and disabled state', async () => {
+    const client = new MockIptvApiClient()
+    vi.spyOn(client, 'getGroups').mockResolvedValue([
+      { name: 'Enabled group', channelCount: 2, enabledCount: 2 },
+      { name: 'Disabled group', channelCount: 3, enabledCount: 0 },
+      { name: 'Partial group', channelCount: 4, enabledCount: 2 },
+    ])
+    renderWithQuery(<GroupsPage client={client} />)
+    expect(await screen.findByText('Partial group')).toBeInTheDocument()
+    const pick = async (label: string) => {
+      await userEvent.click(screen.getByRole('button', { name: 'Filter by group state' }))
+      await userEvent.click(screen.getByRole('option', { name: new RegExp(`^${label}`) }).querySelector('button')!)
+    }
+    await pick('Partially enabled')
+    expect(screen.getByText('Partial group')).toBeInTheDocument()
+    expect(screen.queryByText('Enabled group')).not.toBeInTheDocument()
+    expect(screen.queryByText('Disabled group')).not.toBeInTheDocument()
+    await pick('Disabled')
+    expect(screen.getByText('Disabled group')).toBeInTheDocument()
+    expect(screen.queryByText('Partial group')).not.toBeInTheDocument()
+    await pick('Enabled')
+    expect(screen.getByText('Enabled group')).toBeInTheDocument()
+    expect(screen.queryByText('Disabled group')).not.toBeInTheDocument()
+    await pick('All states')
+    expect(screen.getByText('Disabled group')).toBeInTheDocument()
+    expect(screen.getByText('Partial group')).toBeInTheDocument()
   })
 
   it('scopes groups and group changes to the selected provider', async () => {
