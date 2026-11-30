@@ -70,6 +70,8 @@ The policy allows inline scripts because TanStack Start emits inline hydration s
 
 The policy blocks inline event-handler attributes with `script-src-attr 'none'`.
 
+The policy allows `blob:` media sources with `media-src 'self' blob:`. The stream preview attaches its Media Source Extensions buffer through a `blob:` URL. Chromium browsers block the preview without this directive.
+
 Keep this policy on the web route. Do not apply it to MPEG-TS or XMLTV output routes.
 
 ## Backup procedure
