@@ -16,14 +16,14 @@ async-stream.workspace = true
 axum.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
-iptv-api = { path = "../../crates/api", version = "0.4.22" }
-iptv-domain = { path = "../../crates/domain", version = "0.4.22" }
+iptv-api = { path = "../../crates/api", version = "0.4.23" }
+iptv-domain = { path = "../../crates/domain", version = "0.4.23" }
 jiff.workspace = true
-iptv-ingest = { path = "../../crates/ingest", version = "0.4.22" }
-iptv-media = { path = "../../crates/media", version = "0.4.22" }
-iptv-parsers = { path = "../../crates/parsers", version = "0.4.22" }
-iptv-persistence = { path = "../../crates/persistence", version = "0.4.22" }
-iptv-sports = { path = "../../crates/sports", version = "0.4.22" }
+iptv-ingest = { path = "../../crates/ingest", version = "0.4.23" }
+iptv-media = { path = "../../crates/media", version = "0.4.23" }
+iptv-parsers = { path = "../../crates/parsers", version = "0.4.23" }
+iptv-persistence = { path = "../../crates/persistence", version = "0.4.23" }
+iptv-sports = { path = "../../crates/sports", version = "0.4.23" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
