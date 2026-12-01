@@ -1487,6 +1487,37 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn ffmpeg_brokered_start_runs_the_fixed_adapter() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route("/live.ts", axum::routing::get(|| async { "" })),
+            )
+            .await
+            .unwrap();
+        });
+        let session = ProcessAdapterKind::Ffmpeg
+            .start_brokered(
+                reqwest::Client::new(),
+                CredentialBrokerEndpoint::new(format!("http://{address}/live.ts")),
+                MpegTsRingConfig::new(8, 8).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(10), session.shutdown())
+                .await
+                .is_ok()
+        );
+        upstream.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn hls_brokered_process_receives_the_loopback_manifest_url() {
         let endpoint = CredentialBrokerEndpoint::new(
             "http://provider.invalid/live/master.m3u8?username=provider-user&password=provider-password",

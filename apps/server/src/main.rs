@@ -4999,11 +4999,7 @@ mod tests {
         transaction.rollback().await.unwrap();
         let rolled_back_payload = rolled_back_id.to_string();
         let rolled_back_notification = tokio::time::timeout(Duration::from_millis(200), async {
-            loop {
-                let notification = probe.recv().await.expect("probe notification");
-                if notification.payload() == rolled_back_payload {
-                    return;
-                }
+            while probe.recv().await.expect("probe notification").payload() != rolled_back_payload {
             }
         })
         .await;
@@ -5019,12 +5015,12 @@ mod tests {
         // The fallback poll waits five seconds, so a claim in under two
         // seconds proves that the notification woke the worker.
         let claimed = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
+            let mut claimed = None;
+            while claimed.is_none() {
                 wait_for_job(&notify).await;
-                if let Some(claimed) = jobs.claim("notify-test").await.unwrap() {
-                    return claimed;
-                }
+                claimed = jobs.claim("notify-test").await.unwrap();
             }
+            claimed.expect("claimed job")
         })
         .await
         .expect("notification must claim before the fallback poll");
