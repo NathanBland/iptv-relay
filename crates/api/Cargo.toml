@@ -15,11 +15,11 @@ futures-util.workspace = true
 getrandom.workspace = true
 http-body-util.workspace = true
 jsonwebtoken.workspace = true
-iptv-domain = { path = "../domain", version = "0.4.23" }
+iptv-domain = { path = "../domain", version = "0.4.24" }
 jiff.workspace = true
-iptv-media = { path = "../media", version = "0.4.23" }
-iptv-persistence = { path = "../persistence", version = "0.4.23" }
-iptv-sports = { path = "../sports", version = "0.4.23" }
+iptv-media = { path = "../media", version = "0.4.24" }
+iptv-persistence = { path = "../persistence", version = "0.4.24" }
+iptv-sports = { path = "../sports", version = "0.4.24" }
 reqwest = { workspace = true, features = ["json"] }
 serde.workspace = true
 serde_json.workspace = true
