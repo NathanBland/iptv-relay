@@ -2280,6 +2280,19 @@ mod tests {
 
     use super::*;
 
+    /// Builds a source that uses the native HTTP adapter. The default
+    /// `Auto` policy selects `FFmpeg`, so tests of the native path must set
+    /// the policy explicitly.
+    fn native_ts_source(
+        key: HttpTsSessionKey,
+        url: impl Into<Arc<str>>,
+        ring: MpegTsRingConfig,
+    ) -> HttpTsSourceSpec {
+        let mut source = HttpTsSourceSpec::new(key, url, ring);
+        source.set_adapter_policy(InputAdapterPolicy::NativeTs);
+        source
+    }
+
     fn packet(id: u32) -> [u8; MPEG_TS_PACKET_SIZE] {
         match id % 3 {
             0 => pat_packet(),
@@ -2616,7 +2629,13 @@ mod tests {
                 first.ring_snapshot(),
             )
         });
-        assert_eq!(state.requests.load(Ordering::SeqCst), 1);
+        if upstream_is_live {
+            assert_eq!(state.requests.load(Ordering::SeqCst), 1);
+        } else {
+            // VLC runs with `--repeat`, so it can open a finite upstream again
+            // after the end of the first response. The process is still shared.
+            assert!(state.requests.load(Ordering::SeqCst) >= 1);
+        }
         if upstream_is_live {
             assert_eq!(
                 manager
@@ -3225,7 +3244,7 @@ mod tests {
 
         let manager = HttpTsSessionManager::new(Client::new());
         manager.configure_provider(ProviderSpec::new("provider", 1));
-        let source = HttpTsSourceSpec::new(
+        let source = native_ts_source(
             HttpTsSessionKey::new("provider", "channel-1", 1),
             format!("http://{address}/live.ts"),
             MpegTsRingConfig::new(32, 0).unwrap(),
@@ -3573,7 +3592,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .unwrap();
-        let mut flaky = HttpTsSourceSpec::new(
+        let mut flaky = native_ts_source(
             HttpTsSessionKey::new("provider", "flaky", 1),
             format!("http://{address}/primary?token=primary-secret"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -3583,7 +3602,7 @@ mod tests {
             format!("http://{address}/alternate?token=alternate-secret"),
         ));
         flaky.set_recovery_policy(recovery);
-        let sibling = HttpTsSourceSpec::new(
+        let sibling = native_ts_source(
             HttpTsSessionKey::new("provider", "sibling", 1),
             format!("http://{address}/sibling"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -3725,7 +3744,7 @@ mod tests {
 
         let manager = HttpTsSessionManager::new(Client::new());
         manager.configure_provider(ProviderSpec::new("provider", 1));
-        let mut source = HttpTsSourceSpec::new(
+        let mut source = native_ts_source(
             HttpTsSessionKey::new("provider", "expires", 1),
             format!("http://{address}/live?token=provider-secret"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -3992,7 +4011,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .unwrap();
-        let mut flaky = HttpTsSourceSpec::new(
+        let mut flaky = native_ts_source(
             HttpTsSessionKey::new("provider", "flaky-six", 1),
             format!("http://{address}/primary?token=primary-secret"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -4165,7 +4184,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .unwrap();
-        let mut source = HttpTsSourceSpec::new(
+        let mut source = native_ts_source(
             HttpTsSessionKey::new("shared-pool", "same-pool-flaky", 1),
             format!("http://{address}/primary?token=primary-secret"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -4327,7 +4346,7 @@ mod tests {
         manager.configure_provider(ProviderSpec::new("alternate-pool", 1));
 
         // Occupy the alternate pool so recovery cannot acquire a second lease.
-        let occupier = HttpTsSourceSpec::new(
+        let occupier = native_ts_source(
             HttpTsSessionKey::new("alternate-pool", "occupier", 1),
             format!("http://{address}/occupier"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -4348,7 +4367,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .unwrap();
-        let mut flaky = HttpTsSourceSpec::new(
+        let mut flaky = native_ts_source(
             HttpTsSessionKey::new("primary-pool", "capacity-flaky", 1),
             format!("http://{address}/primary?token=primary-secret"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -4471,7 +4490,7 @@ mod tests {
 
         let manager = HttpTsSessionManager::new(Client::new());
         manager.configure_provider(ProviderSpec::new("provider", 1));
-        let mut source = HttpTsSourceSpec::new(
+        let mut source = native_ts_source(
             HttpTsSessionKey::new("provider", "hangs", 1),
             format!("http://{address}/live?token=provider-secret"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -4578,7 +4597,7 @@ mod tests {
 
         let manager = HttpTsSessionManager::new(Client::new());
         manager.configure_provider(ProviderSpec::new("provider", 1));
-        let mut source = HttpTsSourceSpec::new(
+        let mut source = native_ts_source(
             HttpTsSessionKey::new("provider", "keepalive-timing", 1),
             format!("http://{address}/live?token=provider-secret"),
             MpegTsRingConfig::new(64, 64).unwrap(),
@@ -4741,7 +4760,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .unwrap();
-        let mut source = HttpTsSourceSpec::new(
+        let mut source = native_ts_source(
             HttpTsSessionKey::new("primary-pool", "multi-alternate", 1),
             format!("http://{address}/primary?token=primary-secret"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -4857,7 +4876,7 @@ mod tests {
             Duration::from_millis(100),
         )
         .unwrap();
-        let mut source = HttpTsSourceSpec::new(
+        let mut source = native_ts_source(
             HttpTsSessionKey::new("provider", "boundary", 1),
             format!("http://{address}/primary?token=primary-secret"),
             MpegTsRingConfig::new(32, 32).unwrap(),
@@ -5011,7 +5030,7 @@ mod tests {
 
         let manager = HttpTsSessionManager::new(Client::new());
         manager.configure_provider(ProviderSpec::new("provider", 1));
-        let mut source = HttpTsSourceSpec::new(
+        let mut source = native_ts_source(
             HttpTsSessionKey::new("provider", "native-wrap", 1),
             format!("http://{address}/live.ts?username=provider-user&password=provider-password"),
             MpegTsRingConfig::new(3, 0).unwrap(),

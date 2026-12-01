@@ -168,7 +168,7 @@ impl ProcessAdapterKind {
         ring_config: MpegTsRingConfig,
     ) -> Result<BrokeredProcessInputSession, BrokeredProcessStartError> {
         start_brokered(client, endpoint, input_format, |input| match self {
-            Self::Ffmpeg => FfmpegInputAdapter::new().start(input, ring_config),
+            Self::Ffmpeg => FfmpegInputAdapter::for_format(input_format).start(input, ring_config),
             Self::Vlc => VlcInputAdapter::new().start(input, ring_config),
         })
         .await
@@ -191,7 +191,7 @@ impl ProcessAdapterKind {
         ring: MpegTsRing,
     ) -> Result<BrokeredProcessInputSession, BrokeredProcessStartError> {
         start_brokered(client, endpoint, input_format, |input| match self {
-            Self::Ffmpeg => FfmpegInputAdapter::new().start_into(input, ring),
+            Self::Ffmpeg => FfmpegInputAdapter::for_format(input_format).start_into(input, ring),
             Self::Vlc => VlcInputAdapter::new().start_into(input, ring),
         })
         .await
@@ -321,46 +321,64 @@ impl AuditedProcessCommand {
 /// Fixed `FFmpeg` remux-to-MPEG-TS adapter.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FfmpegInputAdapter {
-    _private: (),
+    hls_input: bool,
 }
 
 impl FfmpegInputAdapter {
     pub const fn new() -> Self {
-        Self { _private: () }
+        Self { hls_input: false }
+    }
+
+    /// Returns the adapter for one brokered input format.
+    ///
+    /// An HLS input must not use `-reconnect_at_eof` or
+    /// `-reconnect_streamed`. With those options, `FFmpeg` reads each complete
+    /// playlist again until the reconnect delay passes its limit.
+    pub const fn for_format(format: BrokeredInputFormat) -> Self {
+        Self {
+            hls_input: matches!(format, BrokeredInputFormat::Hls(_)),
+        }
     }
 
     #[must_use]
     pub fn command(self, input: &InputSource) -> AuditedProcessCommand {
+        let mut arguments: Vec<OsString> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostdin".into(),
+            "-reconnect".into(),
+            "1".into(),
+        ];
+        if !self.hls_input {
+            arguments.extend(["-reconnect_at_eof".into(), "1".into()]);
+        }
+        arguments.extend([
+            "-reconnect_on_network_error".into(),
+            "1".into(),
+            "-reconnect_on_http_error".into(),
+            "4xx,5xx".into(),
+        ]);
+        if !self.hls_input {
+            arguments.extend(["-reconnect_streamed".into(), "1".into()]);
+        }
+        arguments.extend([
+            "-reconnect_delay_max".into(),
+            "2".into(),
+            "-i".into(),
+            input.command_argument(),
+            "-map".into(),
+            "0".into(),
+            "-c".into(),
+            "copy".into(),
+            "-f".into(),
+            "mpegts".into(),
+            "pipe:1".into(),
+        ]);
         AuditedProcessCommand {
             adapter: ProcessAdapterKind::Ffmpeg,
             executable: ProcessAdapterKind::Ffmpeg.executable(),
-            arguments: vec![
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "error".into(),
-                "-nostdin".into(),
-                "-reconnect".into(),
-                "1".into(),
-                "-reconnect_at_eof".into(),
-                "1".into(),
-                "-reconnect_on_network_error".into(),
-                "1".into(),
-                "-reconnect_on_http_error".into(),
-                "4xx,5xx".into(),
-                "-reconnect_streamed".into(),
-                "1".into(),
-                "-reconnect_delay_max".into(),
-                "2".into(),
-                "-i".into(),
-                input.command_argument(),
-                "-map".into(),
-                "0".into(),
-                "-c".into(),
-                "copy".into(),
-                "-f".into(),
-                "mpegts".into(),
-                "pipe:1".into(),
-            ],
+            arguments,
         }
     }
 
@@ -1220,6 +1238,21 @@ mod tests {
         );
         let debug = format!("{command:?}");
         assert!(!debug.contains("token=x"));
+    }
+
+    #[test]
+    fn ffmpeg_hls_arguments_do_not_reconnect_at_end_of_file() {
+        let source = InputSource::loopback_http("http://127.0.0.1:8080/master.m3u8").unwrap();
+        let hls =
+            FfmpegInputAdapter::for_format(BrokeredInputFormat::Hls(HlsBrokerConfig::default()))
+                .command(&source);
+        let arguments = argument_strings(&hls);
+        assert!(arguments.contains(&"-reconnect_on_network_error".to_owned()));
+        assert!(!arguments.contains(&"-reconnect_at_eof".to_owned()));
+        assert!(!arguments.contains(&"-reconnect_streamed".to_owned()));
+
+        let direct = FfmpegInputAdapter::for_format(BrokeredInputFormat::DirectMpegTs);
+        assert_eq!(direct, FfmpegInputAdapter::new());
     }
 
     #[test]
