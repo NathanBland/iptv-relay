@@ -2036,6 +2036,8 @@ pub struct ViewerHandle {
     session: Arc<HttpTsSession>,
     cursor: crate::RingCursor,
     registration: ViewerRegistration,
+    /// The session failure count when this viewer attached.
+    failures_at_attach: u64,
 }
 
 impl fmt::Debug for ViewerHandle {
@@ -2059,10 +2061,12 @@ impl ViewerHandle {
         let registration = session
             .diagnostics
             .register_viewer(cursor.generation(), cursor.next_sequence());
+        let failures_at_attach = session.diagnostics.failure_count();
         Self {
             session,
             cursor,
             registration,
+            failures_at_attach,
         }
     }
 
@@ -2117,10 +2121,16 @@ impl ViewerHandle {
             .ring
             .lead_millis(generation, position)
             .map(std::time::Duration::from_millis);
+        // Read the failure count after the ring snapshot. After a provider
+        // failure the session records the failure and then writes null
+        // keepalive packets. A keepalive packet in the snapshot above therefore
+        // always comes with a failure count that this read sees.
+        let failed = self.session.diagnostics.failure_count() > self.failures_at_attach;
         crate::slate::ViewerStartupStatus {
             buffered,
             lead,
             closed: snapshot.closed.is_some(),
+            failed,
         }
     }
 
@@ -2131,6 +2141,7 @@ impl ViewerHandle {
             session,
             mut cursor,
             registration,
+            ..
         } = self;
         let max_packets = session.viewer_batch_packets.get();
         let mut pacer = (!session.viewer_delay.is_zero()).then(crate::pacing::Pacer::new);
@@ -3773,6 +3784,122 @@ mod tests {
         assert!(state.requests.load(Ordering::SeqCst) > 1);
 
         drop(stream);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn startup_status_reports_a_failure_when_keepalive_packets_buffer() {
+        use std::{convert::Infallible, sync::Arc};
+
+        use axum::{
+            Router,
+            body::Body,
+            extract::State,
+            http::StatusCode,
+            response::{IntoResponse, Response},
+            routing::get,
+        };
+        use tokio::{net::TcpListener, time::timeout};
+
+        use crate::slate::{Readiness, viewer_readiness};
+
+        #[derive(Clone)]
+        struct FailingState {
+            requests: Arc<AtomicUsize>,
+        }
+
+        // The first request gives headers and then no media. Later requests
+        // fail, so the session stays in recovery and writes keepalive packets.
+        async fn failing(State(state): State<FailingState>) -> Response {
+            if state.requests.fetch_add(1, Ordering::SeqCst) > 0 {
+                return (StatusCode::SERVICE_UNAVAILABLE, Body::empty()).into_response();
+            }
+            let stream = async_stream::stream! {
+                std::future::pending::<()>().await;
+                yield Ok::<_, Infallible>(Bytes::new());
+            };
+            Body::from_stream(stream).into_response()
+        }
+
+        async fn healthy() -> Response {
+            let stream = async_stream::stream! {
+                yield Ok::<_, Infallible>(labelled_generation(1));
+                std::future::pending::<()>().await;
+            };
+            Body::from_stream(stream).into_response()
+        }
+
+        async fn wait_until_buffered(viewer: &ViewerHandle) -> crate::slate::ViewerStartupStatus {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let status = viewer.startup_status();
+                    if status.buffered {
+                        return status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the viewer buffers packets in time")
+        }
+
+        let state = FailingState {
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let app = Router::new()
+            .route("/failing", get(failing))
+            .route("/healthy", get(healthy))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let manager = HttpTsSessionManager::new(Client::new());
+        manager.configure_provider(ProviderSpec::new("provider", 2));
+        let policy = RecoveryPolicy::new(
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let mut failing_source = HttpTsSourceSpec::new(
+            HttpTsSessionKey::new("provider", "failing", 1),
+            format!("http://{address}/failing"),
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        failing_source.set_recovery_policy(policy);
+        failing_source.set_adapter_policy(InputAdapterPolicy::NativeTs);
+        let mut healthy_source = HttpTsSourceSpec::new(
+            HttpTsSessionKey::new("provider", "healthy", 1),
+            format!("http://{address}/healthy"),
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        healthy_source.set_recovery_policy(policy);
+        healthy_source.set_adapter_policy(InputAdapterPolicy::NativeTs);
+
+        // Only keepalive packets reach the failing viewer. The status must
+        // report the failure, so the readiness check does not start output.
+        let failing_viewer = manager.try_open(failing_source).await.unwrap();
+        let status = wait_until_buffered(&failing_viewer).await;
+        assert!(status.failed, "{status:?}");
+        assert!(!status.closed, "{status:?}");
+        assert_eq!(
+            viewer_readiness(Duration::ZERO, status, Duration::ZERO),
+            Readiness::Failed
+        );
+
+        // Live media without a failure is ready.
+        let healthy_viewer = manager.try_open(healthy_source).await.unwrap();
+        let status = wait_until_buffered(&healthy_viewer).await;
+        assert!(!status.failed, "{status:?}");
+        assert_eq!(
+            viewer_readiness(Duration::ZERO, status, Duration::ZERO),
+            Readiness::Ready
+        );
+
+        drop(failing_viewer);
+        drop(healthy_viewer);
         server.abort();
     }
 

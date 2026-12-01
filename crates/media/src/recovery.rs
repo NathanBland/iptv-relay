@@ -281,6 +281,10 @@ impl SessionDiagnostics {
         inner.last_failure = Some(failure);
     }
 
+    pub(crate) fn failure_count(&self) -> u64 {
+        self.inner.lock().failure_count
+    }
+
     pub(crate) fn reconnect_attempts(&self) -> u64 {
         self.inner.lock().reconnect_attempts
     }
