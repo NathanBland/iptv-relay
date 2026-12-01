@@ -4626,12 +4626,9 @@ const PREVIEW_READINESS_POLL: Duration = Duration::from_millis(125);
 ///
 /// An adapter process can start and then fail before it sends media. The
 /// function therefore waits for live media with the readiness check of the
-/// slate path before it sends the response headers.
-///
-/// The readiness check alone is not sufficient. After a provider failure the
-/// session writes null keepalive packets while it restarts the input, and the
-/// readiness check counts those packets as buffered media. A new session
-/// failure before readiness therefore also ends the preview with `502`.
+/// slate path before it sends the response headers. The readiness check
+/// fails when the session records a provider failure after the viewer
+/// attached, so null keepalive packets do not count as live media.
 async fn open_preview_response(state: &AppState, channel_id: Uuid) -> Response {
     let ChannelSource {
         spec,
@@ -4650,20 +4647,14 @@ async fn open_preview_response(state: &AppState, channel_id: Uuid) -> Response {
     passive_capture::spawn_passive_capture(catalog, channel_id, &viewer);
     rate_capture::spawn_rate_capture(catalog, provider_stream_id, &viewer);
 
-    // A shared session can have failures from before this viewer attached.
-    let failures_at_open = viewer.session_snapshot().failure_count;
     let since = tokio::time::Instant::now();
     loop {
-        // Read the failure count before the ring status. The session records
-        // a failure before it writes the first keepalive packet.
-        let failed = viewer.session_snapshot().failure_count > failures_at_open;
         let status = viewer.startup_status();
-        if failed {
-            return preview_start_failed_response(true);
-        }
         match viewer_readiness(target, status, since.elapsed()) {
             Readiness::Ready => return mpeg_ts_response(viewer),
-            Readiness::Failed => return preview_start_failed_response(status.closed),
+            Readiness::Failed => {
+                return preview_start_failed_response(status.closed || status.failed);
+            }
             Readiness::Waiting { .. } => tokio::time::sleep(PREVIEW_READINESS_POLL).await,
         }
     }

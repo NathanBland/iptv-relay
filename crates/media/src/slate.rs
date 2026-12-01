@@ -502,12 +502,16 @@ impl RetrySchedule {
 /// The start state of a viewer that has not sent media yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ViewerStartupStatus {
-    /// True when media exists after the viewer position.
+    /// True when packets exist after the viewer position. The packets can be
+    /// null keepalive packets that the session writes after a failure.
     pub buffered: bool,
     /// Media time between the viewer position and the newest data.
     pub lead: Option<Duration>,
     /// True when the shared ring is closed.
     pub closed: bool,
+    /// True when the session recorded a provider failure after the viewer
+    /// attached. The buffered packets can then be keepalive packets, not media.
+    pub failed: bool,
 }
 
 /// The decision for a viewer that waits for live media.
@@ -530,13 +534,17 @@ pub fn start_lead_target(viewer_delay: Duration) -> Duration {
 }
 
 /// Decides if a viewer can start live output.
+///
+/// A closed ring or a session failure after the viewer attached gives
+/// [`Readiness::Failed`]. After a failure the buffered packets can be null
+/// keepalive packets, so the viewer must not start live output from them.
 #[must_use]
 pub fn viewer_readiness(
     target: Duration,
     status: ViewerStartupStatus,
     waited: Duration,
 ) -> Readiness {
-    if status.closed {
+    if status.closed || status.failed {
         return Readiness::Failed;
     }
     if !status.buffered {
@@ -1497,7 +1505,7 @@ pub async fn open_with_slates(
 /// A viewer that already has live media waits
 /// [`BUFFERED_GRACE_EXTENSION`] after the grace deadline.
 fn grace_limit(deadline: Instant, status: ViewerStartupStatus) -> Instant {
-    if status.buffered && !status.closed {
+    if status.buffered && !status.closed && !status.failed {
         deadline + BUFFERED_GRACE_EXTENSION
     } else {
         deadline
