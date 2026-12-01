@@ -38,7 +38,10 @@ use iptv_media::{
     HttpTsSourceSpec, InputAdapterPolicy, MatroskaBitrates, MpegTsRingConfig, PoolSnapshot,
     ProviderSpec, RecoveryPolicy, SessionFailureKind, SessionStartError, SessionState, SlotLease,
     ViewerHandle,
-    slate::{MeasuredStreamProfile, SlateOptions, SlateProfile, SlatedOpen, open_with_slates},
+    slate::{
+        MeasuredStreamProfile, Readiness, SlateOptions, SlateProfile, SlatedOpen, open_with_slates,
+        start_lead_target, viewer_readiness,
+    },
     spawn_matroska_remux,
 };
 use iptv_persistence::{
@@ -4589,10 +4592,12 @@ async fn has_channel_stream(state: &AppState, channel_id: Uuid) -> bool {
     tag = "channels",
     params(("channel_id" = String, Path, description = "Canonical channel UUID")),
     responses(
-        (status = 200, description = "MPEG-TS byte stream", content_type = "video/mp2t"),
+        (status = 200, description = "MPEG-TS byte stream of the live provider media, without slates", content_type = "video/mp2t"),
         (status = 401, body = ProblemDetails),
         (status = 404, body = ProblemDetails),
-        (status = 503, body = ProblemDetails)
+        (status = 502, body = ProblemDetails),
+        (status = 503, body = ProblemDetails),
+        (status = 504, body = ProblemDetails)
     )
 )]
 #[allow(clippy::too_many_lines)]
@@ -4607,7 +4612,83 @@ async fn channel_stream(
     let Some(uuid) = Uuid::parse_str(&channel_id).ok() else {
         return not_found();
     };
-    open_channel_response(&state, uuid, OutputContainer::MpegTs).await
+    open_preview_response(&state, uuid).await
+}
+
+/// The interval of the readiness checks of a preview viewer.
+const PREVIEW_READINESS_POLL: Duration = Duration::from_millis(125);
+
+/// Opens the live provider media of a channel for the management preview.
+///
+/// The preview does not use slates. A browser decoder cannot always follow
+/// the splice from a slate to live media, so a provider problem becomes an
+/// HTTP error. The preview shows the error and the operator can retry.
+///
+/// An adapter process can start and then fail before it sends media. The
+/// function therefore waits for live media with the readiness check of the
+/// slate path before it sends the response headers.
+///
+/// The readiness check alone is not sufficient. After a provider failure the
+/// session writes null keepalive packets while it restarts the input, and the
+/// readiness check counts those packets as buffered media. A new session
+/// failure before readiness therefore also ends the preview with `502`.
+async fn open_preview_response(state: &AppState, channel_id: Uuid) -> Response {
+    let ChannelSource {
+        spec,
+        provider_stream_id,
+        ..
+    } = match channel_source_spec(state, channel_id).await {
+        Ok(source) => source,
+        Err(response) => return *response,
+    };
+    let target = start_lead_target(spec.viewer_delay());
+    let viewer = match state.media.try_open(spec).await {
+        Ok(viewer) => viewer,
+        Err(error) => return session_start_response(error),
+    };
+    let catalog = state.catalog_repository.as_ref();
+    passive_capture::spawn_passive_capture(catalog, channel_id, &viewer);
+    rate_capture::spawn_rate_capture(catalog, provider_stream_id, &viewer);
+
+    // A shared session can have failures from before this viewer attached.
+    let failures_at_open = viewer.session_snapshot().failure_count;
+    let since = tokio::time::Instant::now();
+    loop {
+        // Read the failure count before the ring status. The session records
+        // a failure before it writes the first keepalive packet.
+        let failed = viewer.session_snapshot().failure_count > failures_at_open;
+        let status = viewer.startup_status();
+        if failed {
+            return preview_start_failed_response(true);
+        }
+        match viewer_readiness(target, status, since.elapsed()) {
+            Readiness::Ready => return mpeg_ts_response(viewer),
+            Readiness::Failed => return preview_start_failed_response(status.closed),
+            Readiness::Waiting { .. } => tokio::time::sleep(PREVIEW_READINESS_POLL).await,
+        }
+    }
+}
+
+/// Returns the error of a preview viewer that failed before live media.
+///
+/// `failed` is true when the provider session failed or closed. Otherwise the
+/// viewer reached the no-media limit of the readiness check.
+fn preview_start_failed_response(failed: bool) -> Response {
+    if failed {
+        retryable_problem(
+            StatusCode::BAD_GATEWAY,
+            "upstream-failed-before-media",
+            "Upstream stream failed before media",
+            "the provider session failed before it sent media",
+        )
+    } else {
+        retryable_problem(
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream-no-media",
+            "Upstream sent no media",
+            "the provider sent no media before the startup limit",
+        )
+    }
 }
 
 #[utoipa::path(
@@ -12788,6 +12869,130 @@ mod tests {
         for value in response.headers().values() {
             assert!(!value.to_str().unwrap_or_default().contains("super-secret"));
         }
+    }
+
+    /// Adds one enabled channel with an in-memory stream source.
+    async fn add_preview_channel(app_state: &AppState, upstream_url: String) -> Uuid {
+        let channel_id = Uuid::now_v7();
+        app_state
+            .catalog
+            .write()
+            .await
+            .channels
+            .push(ChannelRecord {
+                id: channel_id,
+                number: "1".into(),
+                name: "Preview".into(),
+                group: None,
+                logo_url: None,
+                enabled: true,
+            });
+        app_state
+            .set_stream_source(ChannelStreamSource {
+                channel_id,
+                provider_pool_id: "provider".into(),
+                source_id: "preview".into(),
+                generation: 1,
+                upstream_url: upstream_url.into(),
+                max_connections: 1,
+                estimated_bitrate_bits_per_second: 3_700_000,
+            })
+            .await;
+        channel_id
+    }
+
+    fn preview_stream_request(channel_id: Uuid) -> Request<Body> {
+        Request::get(format!("/api/v1/channels/{channel_id}/stream"))
+            .header(header::AUTHORIZATION, "Bearer admin-secret")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn preview_stream_errors_are_http_errors_without_slates() {
+        // The upstream answers every request with HTTP 404. The result does
+        // not depend on the input adapter:
+        // - A native HTTP adapter fails in `try_open`.
+        // - An `FFmpeg` adapter starts, fails, and closes before media.
+        // - An `FFmpeg` adapter on a host without `FFmpeg` cannot start.
+        let (upstream, _requests) = spawn_counting_espn_mock().await;
+        let app_state = state();
+        let channel_id = add_preview_channel(
+            &app_state,
+            format!("{upstream}/live.ts?password=super-secret"),
+        )
+        .await;
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            router(app_state).oneshot(preview_stream_request(channel_id)),
+        )
+        .await
+        .expect("the preview fails before the no-media limit")
+        .unwrap();
+        // The preview does not send a slate or an empty 200 response. A
+        // provider error is an HTTP error that the browser preview can show.
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = response_text(response).await;
+        assert!(
+            [
+                "upstream-start-failed",
+                "upstream-adapter-failed",
+                "upstream-failed-before-media",
+            ]
+            .iter()
+            .any(|code| body.contains(code)),
+            "{body}"
+        );
+        assert!(!body.contains("super-secret"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn preview_start_failures_separate_closed_and_silent_upstreams() {
+        let closed = preview_start_failed_response(true);
+        assert_eq!(closed.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            response_text(closed)
+                .await
+                .contains("upstream-failed-before-media")
+        );
+
+        let silent = preview_start_failed_response(false);
+        assert_eq!(silent.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(response_text(silent).await.contains("upstream-no-media"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_stream_sends_live_media_after_it_is_ready() {
+        let upstream = spawn_live_ts_upstream().await;
+        let app_state = state();
+        let channel_id = add_preview_channel(&app_state, upstream).await;
+
+        let response = router(app_state)
+            .oneshot(preview_stream_request(channel_id))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
+        // The live stream does not end. Read one MPEG-TS packet.
+        let mut body = response.into_body().into_data_stream();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while received.len() < 188 {
+                let chunk = futures_util::StreamExt::next(&mut body)
+                    .await
+                    .expect("the preview sends data")
+                    .expect("the body reads");
+                received.extend_from_slice(&chunk);
+            }
+        })
+        .await
+        .expect("the preview sends live media in time");
+        assert_eq!(
+            received[0], 0x47,
+            "the body starts with an MPEG-TS sync byte"
+        );
     }
 
     #[test]

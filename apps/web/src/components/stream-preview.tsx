@@ -14,6 +14,17 @@ interface StreamPreviewProps {
 
 type PreviewStatus = 'loading' | 'ready' | 'playing' | 'error' | 'stopped'
 
+/** The number of times the preview starts a new player after a decode error. */
+const MAX_DECODE_RESTARTS = 1
+/** The `MediaError.MEDIA_ERR_DECODE` code. */
+const MEDIA_ERR_DECODE = 3
+
+/** Describes a media element error and includes the browser detail when it exists. */
+function describeMediaError(error: MediaError | null): string {
+  const detail = error?.message ? ` (${error.message})` : ''
+  return `The browser could not decode the live stream${detail}.`
+}
+
 /**
  * Describes a rejected `HTMLMediaElement.play()` call.
  * Returns `null` when the browser blocked autoplay, because a tap on the native play control can still start playback.
@@ -46,9 +57,11 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
   const playerRef = useRef<ReturnType<typeof mpegts.createPlayer> | null>(null)
   const [status, setStatus] = useState<PreviewStatus>('loading')
   const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let cancelled = false
+    let failed = false
     let removeVideoListeners = () => {}
     let removePlayerListener = () => {}
 
@@ -70,11 +83,22 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
         video.muted = true
         video.defaultMuted = true
 
-        const handlePlaying = () => setStatus('playing')
-        const handleMediaError = () => {
+        // A decode error can come from one damaged part of a live stream. Start a new player one time before the preview shows the error.
+        const fail = (message: string, canRestart: boolean) => {
+          if (cancelled || failed) return
+          failed = true
+          if (canRestart && attempt < MAX_DECODE_RESTARTS) {
+            setStatus('loading')
+            setError('')
+            setAttempt(attempt + 1)
+            return
+          }
           setStatus('error')
-          setError('The browser could not decode the live stream.')
+          setError(message)
         }
+
+        const handlePlaying = () => setStatus('playing')
+        const handleMediaError = () => fail(describeMediaError(video.error), video.error?.code === MEDIA_ERR_DECODE)
         video.addEventListener('playing', handlePlaying)
         video.addEventListener('error', handleMediaError)
         removeVideoListeners = () => {
@@ -93,9 +117,14 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
           liveBufferLatencyMinRemain: 0.3,
         })
 
-        const handlePlayerError = (_type: string, detail: string) => {
-          setStatus('error')
-          setError(`Live stream playback failed: ${detail}`)
+        const handlePlayerError = (type: string, detail: string) => {
+          const isMediaError = type === mpegts.ErrorTypes.MEDIA_ERROR
+          // The media element error has the browser detail. The player error only names the player module.
+          if (isMediaError && video.error) {
+            handleMediaError()
+            return
+          }
+          fail(`Live stream playback failed: ${detail}`, isMediaError)
         }
         player.on(mpegts.Events.ERROR, handlePlayerError)
         removePlayerListener = () => player.off(mpegts.Events.ERROR, handlePlayerError)
@@ -130,7 +159,7 @@ export function StreamPreview({ channelId, channelName, client, onClose }: Strea
         playerRef.current = null
       }
     }
-  }, [channelId, client])
+  }, [attempt, channelId, client])
 
   function handleStop() {
     const player = playerRef.current

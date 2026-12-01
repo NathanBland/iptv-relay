@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
@@ -18,6 +18,7 @@ const player = vi.hoisted(() => ({
 const mpegts = vi.hoisted(() => ({
   supported: true,
   Events: { ERROR: 'error' },
+  ErrorTypes: { NETWORK_ERROR: 'NetworkError', MEDIA_ERROR: 'MediaError', OTHER_ERROR: 'OtherError' },
   getFeatureList: vi.fn(() => ({ mseLivePlayback: mpegts.supported })),
   createPlayer: vi.fn(() => player),
 }))
@@ -130,6 +131,60 @@ describe('stream preview', () => {
     const client = new MockIptvApiClient()
     render(<StreamPreview channelId="six" channelName="Six" client={client} onClose={vi.fn()} />)
     expect(await screen.findByRole('alert')).toHaveTextContent('NotSupportedError: No supported source')
+  })
+
+  it('starts a new player one time after a decode error and then shows the browser detail', async () => {
+    mpegts.supported = true
+    player.load.mockImplementation(() => undefined)
+    player.play.mockImplementation(() => undefined)
+    mpegts.createPlayer.mockClear()
+    player.destroy.mockClear()
+    const client = new MockIptvApiClient()
+    const view = render(<StreamPreview channelId="seven" channelName="Seven" client={client} onClose={vi.fn()} />)
+    await waitFor(() => expect(mpegts.createPlayer).toHaveBeenCalledTimes(1))
+    const video = view.container.querySelector('video')!
+    Object.defineProperty(video, 'error', {
+      configurable: true,
+      value: { code: 3, message: 'PipelineStatus::PIPELINE_ERROR_DECODE: video decode error!' },
+    })
+
+    fireEvent.error(video)
+    await waitFor(() => expect(mpegts.createPlayer).toHaveBeenCalledTimes(2))
+    expect(player.destroy).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    fireEvent.error(video)
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The browser could not decode the live stream (PipelineStatus::PIPELINE_ERROR_DECODE: video decode error!).',
+    )
+    expect(mpegts.createPlayer).toHaveBeenCalledTimes(2)
+  })
+
+  it('uses the media element detail for a player media error and does not restart for network errors', async () => {
+    mpegts.supported = true
+    player.load.mockImplementation(() => undefined)
+    player.play.mockImplementation(() => undefined)
+    mpegts.createPlayer.mockClear()
+    player.on.mockClear()
+    const client = new MockIptvApiClient()
+    const first = render(<StreamPreview channelId="eight" channelName="Eight" client={client} onClose={vi.fn()} />)
+    await waitFor(() => expect(player.on).toHaveBeenCalledTimes(1))
+    const video = first.container.querySelector('video')!
+    Object.defineProperty(video, 'error', { configurable: true, value: { code: 4, message: 'MEDIA_ELEMENT_ERROR: Format error' } })
+    const emitError = player.on.mock.calls[0]![1] as (type: string, detail: string) => void
+    act(() => emitError('MediaError', 'MediaMSEError'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not decode the live stream (MEDIA_ELEMENT_ERROR: Format error)')
+    expect(mpegts.createPlayer).toHaveBeenCalledTimes(1)
+    first.unmount()
+
+    player.on.mockClear()
+    mpegts.createPlayer.mockClear()
+    render(<StreamPreview channelId="nine" channelName="Nine" client={client} onClose={vi.fn()} />)
+    await waitFor(() => expect(player.on).toHaveBeenCalledTimes(1))
+    const emitNetworkError = player.on.mock.calls[0]![1] as (type: string, detail: string) => void
+    act(() => emitNetworkError('NetworkError', 'HttpStatusCodeInvalid'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Live stream playback failed: HttpStatusCodeInvalid')
+    expect(mpegts.createPlayer).toHaveBeenCalledTimes(1)
   })
 
   it('reports a generic message for non-Error preview failures', async () => {
