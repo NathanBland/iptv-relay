@@ -418,6 +418,8 @@ Install these tools:
 - Node 24 and pnpm 11.
 - FFmpeg and VLC CLI for live adapter tests.
 - `cargo-llvm-cov` for the Rust coverage gate.
+- The Playwright Chromium browser for the browser acceptance gate. To install it, run `pnpm exec playwright install chromium` in `apps/web`.
+- MkDocs with Material for the documentation gate.
 
 Run the doctor check:
 

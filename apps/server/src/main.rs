@@ -4969,6 +4969,16 @@ mod tests {
             .expect("repeat notification migration");
         }
         let jobs = JobRepository::new(database.pool().clone());
+        // `job_available` is a database-wide channel. Other tests that run at
+        // the same time insert jobs in their own schemas, so this test matches
+        // notifications by job ID and drains stray wakeups.
+        let mut probe = sqlx::postgres::PgListener::connect_with(database.pool())
+            .await
+            .expect("connect probe listener");
+        probe
+            .listen("job_available")
+            .await
+            .expect("subscribe probe");
         let mut listener = sqlx::postgres::PgListener::connect_with(database.pool())
             .await
             .expect("connect listener");
@@ -4979,38 +4989,47 @@ mod tests {
             forward_job_notifications(&mut listener, &listener_notify).await
         });
         assert!(jobs.claim("notify-test").await.unwrap().is_none());
+        let rolled_back_id = Uuid::now_v7();
         let mut transaction = database.pool().begin().await.unwrap();
         sqlx::query("INSERT INTO jobs (id, kind, payload) VALUES ($1, 'noop', '{}')")
-            .bind(Uuid::now_v7())
+            .bind(rolled_back_id)
             .execute(&mut *transaction)
             .await
             .unwrap();
         transaction.rollback().await.unwrap();
+        let rolled_back_payload = rolled_back_id.to_string();
+        let rolled_back_notification = tokio::time::timeout(Duration::from_millis(200), async {
+            while probe.recv().await.expect("probe notification").payload() != rolled_back_payload {
+            }
+        })
+        .await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), notify.notified())
-                .await
-                .is_err()
+            rolled_back_notification.is_err(),
+            "a rolled-back insert must not notify"
         );
 
         let job = jobs
             .enqueue(&NewJob::immediate("noop", serde_json::json!({})))
             .await
             .unwrap();
-        let started = std::time::Instant::now();
-        let claimed = tokio::time::timeout(Duration::from_millis(50), async {
-            wait_for_job(&notify).await;
-            jobs.claim("notify-test")
-                .await
-                .unwrap()
-                .expect("claim notified job")
+        // The fallback poll waits five seconds, so a claim in under two
+        // seconds proves that the notification woke the worker.
+        let claimed = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut claimed = None;
+            while claimed.is_none() {
+                wait_for_job(&notify).await;
+                claimed = jobs.claim("notify-test").await.unwrap();
+            }
+            claimed.expect("claimed job")
         })
         .await
-        .expect("notification must claim within 50ms");
+        .expect("notification must claim before the fallback poll");
         assert_eq!(claimed.id, job.id);
-        assert!(started.elapsed() < Duration::from_millis(50));
 
         listener_task.abort();
         let _ = listener_task.await;
+        // Drain a wakeup that a stray notification stored before the abort.
+        let _ = tokio::time::timeout(Duration::from_millis(10), notify.notified()).await;
         let job = jobs
             .enqueue(&NewJob::immediate("noop", serde_json::json!({})))
             .await
@@ -5024,6 +5043,7 @@ mod tests {
             .unwrap()
             .expect("fallback claim");
         assert_eq!(claimed.id, job.id);
+        drop(probe);
         database.pool().close().await;
         drop_isolated_schema(&admin, &schema).await;
     }
