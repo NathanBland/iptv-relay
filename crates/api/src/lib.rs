@@ -7510,59 +7510,129 @@ async fn open_channel_response(
         rate_capture::spawn_rate_capture(catalog.as_ref(), provider_stream_id, viewer);
     });
     let options = SlateOptions::new(profile).with_viewer_hook(hook);
-    let tracker = stream_sessions::StreamSessionTracker::start(
-        Arc::clone(&state.stream_sessions),
-        channel_id,
-        container.extension(),
-        provider_stream_id,
-    );
-    // A provider problem never becomes an HTTP error. The client receives a
-    // slate and the relay retries within the provider pool limit.
-    let stream: iptv_media::MatroskaByteStream =
-        match open_with_slates(state.media.clone(), spec, options).await {
-            SlatedOpen::Direct(viewer) if container == OutputContainer::MpegTs => {
-                let stream = tracker.tap_viewer(viewer.into_byte_stream());
-                return mpeg_ts_body_response(Body::from_stream(tracker.body(stream)));
-            }
-            SlatedOpen::Slated(stream) if container == OutputContainer::MpegTs => {
-                let stream = tracker.tap_slated(stream);
-                return mpeg_ts_body_response(Body::from_stream(tracker.body(stream)));
-            }
-            SlatedOpen::Direct(viewer) => {
-                if measured_bits_per_second.is_none() {
-                    measured_bits_per_second = Some(
-                        live_bits_per_second(&viewer.rate_reader(), LIVE_RATE_WAIT)
-                            .await
-                            .unwrap_or(LIVE_RATE_FALLBACK_BITS_PER_SECOND),
-                    );
+    let mut attempt = 1;
+    loop {
+        let tracker = stream_sessions::StreamSessionTracker::start(
+            Arc::clone(&state.stream_sessions),
+            channel_id,
+            container.extension(),
+            provider_stream_id,
+        );
+        // A provider problem never becomes an HTTP error. The client receives a
+        // slate and the relay retries within the provider pool limit.
+        let stream: iptv_media::MatroskaByteStream =
+            match open_with_slates(state.media.clone(), spec.clone(), options.clone()).await {
+                SlatedOpen::Direct(viewer) if container == OutputContainer::MpegTs => {
+                    let stream = tracker.tap_viewer(viewer.into_byte_stream());
+                    return mpeg_ts_body_response(Body::from_stream(tracker.body(stream)));
                 }
-                Box::pin(futures_util::StreamExt::map(
-                    tracker.tap_viewer(viewer.into_byte_stream()),
-                    |chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())),
-                ))
+                SlatedOpen::Slated(stream) if container == OutputContainer::MpegTs => {
+                    let stream = tracker.tap_slated(stream);
+                    return mpeg_ts_body_response(Body::from_stream(tracker.body(stream)));
+                }
+                SlatedOpen::Direct(viewer) => {
+                    if measured_bits_per_second.is_none() {
+                        measured_bits_per_second = Some(
+                            live_bits_per_second(&viewer.rate_reader(), LIVE_RATE_WAIT)
+                                .await
+                                .unwrap_or(LIVE_RATE_FALLBACK_BITS_PER_SECOND),
+                        );
+                    }
+                    Box::pin(futures_util::StreamExt::map(
+                        tracker.tap_viewer(viewer.into_byte_stream()),
+                        |chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())),
+                    ))
+                }
+                SlatedOpen::Slated(stream) => Box::pin(tracker.tap_slated(stream)),
+                SlatedOpen::Failed(error) => {
+                    tracker.fail(&error.to_string());
+                    return session_start_response(error);
+                }
+            };
+        let bitrates = MatroskaBitrates::from_measured(measured_bits_per_second, audio_channels);
+        let output = match spawn_matroska_remux_with_report(stream, bitrates) {
+            Ok((output, report)) => {
+                tracker.set_remux(report);
+                output
             }
-            SlatedOpen::Slated(stream) => Box::pin(tracker.tap_slated(stream)),
-            SlatedOpen::Failed(error) => {
-                tracker.fail(&error.to_string());
-                return session_start_response(error);
+            Err(error) => {
+                warn!(%error, "the matroska remux cannot start");
+                tracker.fail(&format!("the matroska remux cannot start: {error}"));
+                return retryable_problem(
+                    StatusCode::BAD_GATEWAY,
+                    "matroska-remux-failed",
+                    "Matroska remux failed to start",
+                    "the relay could not start the matroska remux",
+                );
             }
         };
-    let bitrates = MatroskaBitrates::from_measured(measured_bits_per_second, audio_channels);
-    match spawn_matroska_remux_with_report(stream, bitrates) {
-        Ok((output, report)) => {
-            tracker.set_remux(report);
-            matroska_body_response(Body::from_stream(tracker.body(output)))
+        match first_remux_output(output, MATROSKA_FIRST_OUTPUT_WAIT).await {
+            FirstRemuxOutput::Ready(output) => {
+                return matroska_body_response(Body::from_stream(tracker.body(output)));
+            }
+            FirstRemuxOutput::Empty(reason) => {
+                warn!(
+                    %channel_id,
+                    attempt,
+                    reason = %reason,
+                    "the matroska remux ended before it wrote output"
+                );
+                tracker.fail(&format!(
+                    "the matroska remux ended before it wrote output: {reason}"
+                ));
+                if attempt >= MATROSKA_OPEN_ATTEMPTS {
+                    return retryable_problem(
+                        StatusCode::BAD_GATEWAY,
+                        "matroska-remux-no-output",
+                        "Matroska remux wrote no output",
+                        "the relay could not get media for the matroska remux",
+                    );
+                }
+                attempt += 1;
+            }
         }
-        Err(error) => {
-            warn!(%error, "the matroska remux cannot start");
-            tracker.fail(&format!("the matroska remux cannot start: {error}"));
-            retryable_problem(
-                StatusCode::BAD_GATEWAY,
-                "matroska-remux-failed",
-                "Matroska remux failed to start",
-                "the relay could not start the matroska remux",
-            )
+    }
+}
+
+/// The number of times that a Matroska open starts the remux when the remux
+/// ends before it writes output. The next open gets a slate when the provider
+/// failed.
+const MATROSKA_OPEN_ATTEMPTS: u32 = 2;
+/// The longest time that a Matroska open waits for the first remux output
+/// before it sends the response headers. After this time the response starts
+/// and the body waits for the remux.
+const MATROSKA_FIRST_OUTPUT_WAIT: Duration = Duration::from_secs(20);
+
+/// The first result of a Matroska remux.
+enum FirstRemuxOutput {
+    /// The remux wrote output, or it did not end in the wait. The stream
+    /// gives all output from the start.
+    Ready(iptv_media::MatroskaByteStream),
+    /// The remux ended before it wrote output.
+    Empty(String),
+}
+
+/// Waits for the first output of a Matroska remux.
+///
+/// `FFmpeg` writes no Matroska header when its input has no media. A client
+/// that reads that empty body cannot parse an EBML header. This function lets
+/// the caller try again before it sends the response headers.
+async fn first_remux_output(
+    mut output: iptv_media::MatroskaByteStream,
+    wait: Duration,
+) -> FirstRemuxOutput {
+    let next = futures_util::StreamExt::next(&mut output);
+    let Ok(first) = tokio::time::timeout(wait, next).await else {
+        return FirstRemuxOutput::Ready(output);
+    };
+    match first {
+        Some(Ok(chunk)) if !chunk.is_empty() => {
+            let head = futures_util::stream::once(std::future::ready(Ok(chunk)));
+            FirstRemuxOutput::Ready(Box::pin(futures_util::StreamExt::chain(head, output)))
         }
+        Some(Ok(_)) => FirstRemuxOutput::Empty("the remux wrote an empty chunk".to_owned()),
+        Some(Err(error)) => FirstRemuxOutput::Empty(error.to_string()),
+        None => FirstRemuxOutput::Empty("the remux output ended".to_owned()),
     }
 }
 
@@ -13077,6 +13147,68 @@ mod tests {
         assert_eq!(OutputContainer::from_setting("mp4"), None);
         assert_eq!(OutputContainer::Matroska.extension(), "mkv");
         assert_eq!(OutputContainer::MpegTs.extension(), "ts");
+    }
+
+    #[tokio::test]
+    async fn first_remux_output_reports_a_remux_without_output() {
+        let empty: iptv_media::MatroskaByteStream = Box::pin(futures_util::stream::empty());
+        assert!(matches!(
+            first_remux_output(empty, Duration::from_secs(1)).await,
+            FirstRemuxOutput::Empty(_)
+        ));
+        let failed: iptv_media::MatroskaByteStream = Box::pin(futures_util::stream::once(
+            std::future::ready(Err(std::io::Error::other("broken pipe"))),
+        ));
+        assert!(matches!(
+            first_remux_output(failed, Duration::from_secs(1)).await,
+            FirstRemuxOutput::Empty(reason) if reason == "broken pipe"
+        ));
+    }
+
+    #[tokio::test]
+    async fn first_remux_output_keeps_all_output_from_the_start() {
+        let chunks = vec![
+            Ok(bytes::Bytes::from_static(b"\x1a\x45\xdf\xa3")),
+            Ok(bytes::Bytes::from_static(b"rest")),
+        ];
+        let output: iptv_media::MatroskaByteStream = Box::pin(futures_util::stream::iter(chunks));
+        let FirstRemuxOutput::Ready(mut output) =
+            first_remux_output(output, Duration::from_secs(1)).await
+        else {
+            panic!("the remux output is ready");
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut output).await {
+            body.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(body, b"\x1a\x45\xdf\xa3rest");
+    }
+
+    #[tokio::test]
+    async fn remux_of_keepalive_packets_only_writes_no_output() {
+        // Null packets (PID 0x1FFF) carry no media. FFmpeg finds no streams
+        // and writes no Matroska header, so the open must try again.
+        let mut packet = vec![0x47, 0x1f, 0xff, 0x10];
+        packet.resize(188, 0xff);
+        let input = futures_util::stream::once(std::future::ready(Ok(bytes::Bytes::from(
+            packet.repeat(2_000),
+        ))));
+        let output =
+            iptv_media::spawn_matroska_remux(input, MatroskaBitrates::from_measured(None, 2))
+                .expect("FFmpeg starts");
+        assert!(matches!(
+            first_remux_output(output, Duration::from_secs(30)).await,
+            FirstRemuxOutput::Empty(_)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_remux_output_starts_the_response_after_the_wait() {
+        let pending: iptv_media::MatroskaByteStream = Box::pin(futures_util::stream::pending());
+        assert!(matches!(
+            first_remux_output(pending, Duration::from_secs(20)).await,
+            FirstRemuxOutput::Ready(_)
+        ));
     }
 
     /// Serves an `FFmpeg` MPEG-TS fixture as an endless live upstream.
