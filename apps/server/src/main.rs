@@ -1694,6 +1694,9 @@ async fn run_xtream_short_epg_refresh(
     let mut decoded_bytes = 0_u64;
     let mut checksum = Sha256::new();
     let requested_streams = streams.len();
+    // One failed stream must not stop the rotation. The job records the
+    // first failure and continues with the other streams of the batch.
+    let mut first_failure: Option<IngestError> = None;
     for stream in streams {
         control
             .checkpoint(&IngestProgress {
@@ -1730,7 +1733,16 @@ async fn run_xtream_short_epg_refresh(
                 );
                 continue;
             }
-            Err(error) => return Err(RefreshError::Ingest(error)),
+            Err(error) => {
+                warn!(
+                    source_id = %source.id,
+                    stream_id = stream.stream_id,
+                    error = %error,
+                    "Xtream short EPG request failed for one stream"
+                );
+                first_failure.get_or_insert(error);
+                continue;
+            }
             Ok(payload) => payload,
         };
         downloaded_bytes = downloaded_bytes.saturating_add(payload.downloaded_bytes);
@@ -1774,6 +1786,11 @@ async fn run_xtream_short_epg_refresh(
         warn!(source_id = %source.id, error = %error, "failed to save Xtream short EPG cursor");
     }
     if records.is_empty() {
+        // When every request failed, report the failure. The cursor already
+        // moved, so the next job does not repeat the same streams.
+        if let Some(error) = first_failure {
+            return Err(RefreshError::Ingest(error));
+        }
         warn!(
             source_id = %source.id,
             requested_streams = requested_streams,
@@ -3503,6 +3520,7 @@ mod tests {
     const XTREAM_PHASE_AUTH_FAILURE: u8 = 2;
     const XTREAM_PHASE_EMPTY_STREAMS: u8 = 3;
     const XTREAM_PHASE_PARTIAL_SHORT_EPG: u8 = 4;
+    const XTREAM_PHASE_FAILED_SHORT_EPG_STREAM: u8 = 5;
 
     #[derive(Default)]
     struct XtreamFixtureState {
@@ -3604,6 +3622,11 @@ mod tests {
             }
             Some("get_short_epg") => {
                 state.short_epg_requests.fetch_add(1, Ordering::SeqCst);
+                if state.phase() == XTREAM_PHASE_FAILED_SHORT_EPG_STREAM
+                    && query.get("stream_id").is_some_and(|id| id == "8")
+                {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
                 if state.phase() == XTREAM_PHASE_PARTIAL_SHORT_EPG
                     && query.get("stream_id").is_some_and(|id| id == "8")
                 {
@@ -7272,6 +7295,55 @@ mod tests {
             }),
             "mapped short EPG programme is not current"
         );
+
+        // One stream that fails must not fail the job or stop the rotation.
+        fixture.set_phase(XTREAM_PHASE_FAILED_SHORT_EPG_STREAM);
+        let requests_before = fixture.short_epg_requests();
+        let retry_job = jobs
+            .enqueue_xtream_short_epg(source_id)
+            .await
+            .expect("enqueue second short EPG job")
+            .expect("second short EPG job was queued");
+        sqlx::query("UPDATE jobs SET max_attempts = 1 WHERE id = $1")
+            .bind(retry_job.id)
+            .execute(&pool)
+            .await
+            .expect("set second short EPG job max attempts");
+        force_running(&pool, retry_job.id, worker_id).await;
+        let retry_record = fetch_job(&pool, retry_job.id).await;
+        if let Err(error) = process_job(
+            &jobs,
+            &sources,
+            &snapshots,
+            &catalog,
+            &master_key,
+            worker_id,
+            retry_record,
+            5,
+        )
+        .await
+        {
+            panic!("process_job failed for the second short EPG job: {error:?}");
+        }
+        assert_eq!(
+            job_status(&pool, retry_job.id).await,
+            "succeeded",
+            "one failed stream failed the short EPG job: {:?}",
+            job_last_error(&pool, retry_job.id).await
+        );
+        assert_eq!(
+            fixture.short_epg_requests() - requests_before,
+            2,
+            "the job did not request the stream after the failed stream"
+        );
+        let cursor: Option<i64> = sqlx::query_scalar(
+            "SELECT short_epg_cursor_stream_id FROM provider_accounts WHERE id = $1",
+        )
+        .bind(source_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read short EPG cursor");
+        assert!(cursor.is_some(), "the short EPG cursor was not saved");
 
         delete_source(&pool, source_id).await;
         fixture_server.abort();
