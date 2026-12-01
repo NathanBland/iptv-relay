@@ -168,6 +168,13 @@ struct RingState {
     first_sequence: u64,
     next_sequence: u64,
     safe_boundaries: VecDeque<u64>,
+    /// The PAT/PMT boundaries whose next video PES starts a keyframe. A cursor
+    /// that starts at one of these gives the decoder a complete picture first.
+    keyframe_boundaries: VecDeque<u64>,
+    /// The newest PAT/PMT boundary that waits for its next video PES start.
+    pending_keyframe_check: Option<u64>,
+    /// The PID and stream type of the first video stream in the newest PMT.
+    video_stream: Option<(u16, u8)>,
     psi: PatPmtTracker,
     pcr_pid: Option<u16>,
     pcr: PcrTimeline,
@@ -175,6 +182,63 @@ struct RingState {
     first_write: Option<Instant>,
     bytes_written: u64,
     closed: Option<RingCloseReason>,
+}
+
+impl RingState {
+    /// Records the PAT/PMT boundaries and the keyframe boundaries of one
+    /// packet.
+    fn observe_boundaries(&mut self, packet: &[u8], sequence: u64) {
+        if let Some(boundary) = self.psi.observe(packet, sequence) {
+            self.safe_boundaries.push_back(boundary);
+            self.pcr_pid = self.psi.pcr_pid();
+            self.video_stream = video_stream(&self.psi);
+            self.meter
+                .set_video_pid(self.video_stream.map(|(pid, _)| pid));
+            self.pending_keyframe_check = Some(boundary);
+        }
+        if let (Some(boundary), Some((video_pid, stream_type))) =
+            (self.pending_keyframe_check, self.video_stream)
+            && packet_pid(packet) == video_pid
+            && packet[1] & 0x40 != 0
+        {
+            if crate::slate::is_keyframe(packet, stream_type) {
+                self.keyframe_boundaries.push_back(boundary);
+            }
+            self.pending_keyframe_check = None;
+        }
+    }
+
+    /// Removes the boundaries that the ring no longer holds.
+    fn prune_boundaries(&mut self) {
+        let first = self.first_sequence;
+        while self
+            .safe_boundaries
+            .front()
+            .is_some_and(|boundary| *boundary < first)
+        {
+            self.safe_boundaries.pop_front();
+        }
+        while self
+            .keyframe_boundaries
+            .front()
+            .is_some_and(|boundary| *boundary < first)
+        {
+            self.keyframe_boundaries.pop_front();
+        }
+        if self
+            .pending_keyframe_check
+            .is_some_and(|boundary| boundary < first)
+        {
+            self.pending_keyframe_check = None;
+        }
+        if self
+            .psi
+            .candidate_start()
+            .is_some_and(|boundary| boundary < first)
+        {
+            self.psi.reset();
+        }
+    }
 }
 
 /// Immutable ring accounting useful for health and diagnostics.
@@ -294,6 +358,9 @@ impl MpegTsRing {
                     first_sequence: 0,
                     next_sequence: 0,
                     safe_boundaries: VecDeque::new(),
+                    keyframe_boundaries: VecDeque::new(),
+                    pending_keyframe_check: None,
+                    video_stream: None,
                     psi: PatPmtTracker::default(),
                     pcr_pid: None,
                     pcr: PcrTimeline::default(),
@@ -352,12 +419,7 @@ impl MpegTsRing {
         let now = Instant::now();
         for packet in bytes.chunks_exact(MPEG_TS_PACKET_SIZE) {
             let sequence = state.next_sequence;
-            if let Some(boundary) = state.psi.observe(packet, sequence) {
-                state.safe_boundaries.push_back(boundary);
-                state.pcr_pid = state.psi.pcr_pid();
-                let video_pid = video_pid(&state.psi);
-                state.meter.set_video_pid(video_pid);
-            }
+            state.observe_boundaries(packet, sequence);
             let pid = packet_pid(packet);
             if state.pcr_pid == Some(pid) {
                 let RingState { pcr, meter, .. } = &mut *state;
@@ -386,20 +448,7 @@ impl MpegTsRing {
             state.first_write = Some(Instant::now());
         }
         state.bytes_written = state.bytes_written.saturating_add(bytes.len() as u64);
-        while state
-            .safe_boundaries
-            .front()
-            .is_some_and(|boundary| *boundary < state.first_sequence)
-        {
-            state.safe_boundaries.pop_front();
-        }
-        if state
-            .psi
-            .candidate_start()
-            .is_some_and(|boundary| boundary < state.first_sequence)
-        {
-            state.psi.reset();
-        }
+        state.prune_boundaries();
 
         let outcome = WriteOutcome {
             generation: state.generation,
@@ -432,6 +481,9 @@ impl MpegTsRing {
         state.first_sequence = 0;
         state.next_sequence = 0;
         state.safe_boundaries.clear();
+        state.keyframe_boundaries.clear();
+        state.pending_keyframe_check = None;
+        state.video_stream = None;
         state.psi.reset();
         state.pcr_pid = None;
         state.pcr.reset();
@@ -648,8 +700,7 @@ impl RingCursor {
         }
 
         if self.waiting_for_safe_boundary {
-            if let Some(boundary) = state
-                .safe_boundaries
+            if let Some(boundary) = resume_boundaries(&state)
                 .iter()
                 .copied()
                 .find(|boundary| *boundary >= self.next_sequence)
@@ -657,11 +708,7 @@ impl RingCursor {
                 self.next_sequence = boundary;
                 self.waiting_for_safe_boundary = false;
             } else {
-                if let Some(candidate) = state
-                    .psi
-                    .candidate_start()
-                    .filter(|candidate| *candidate >= self.next_sequence)
-                {
+                if let Some(candidate) = resume_candidate(&state, self.next_sequence) {
                     self.next_sequence = candidate;
                 } else {
                     self.next_sequence = state.next_sequence;
@@ -710,13 +757,14 @@ impl RingCursor {
     }
 }
 
-/// The PID of the first video elementary stream in the newest PMT.
-fn video_pid(psi: &PatPmtTracker) -> Option<u16> {
+/// The PID and stream type of the first video elementary stream in the
+/// newest PMT.
+fn video_stream(psi: &PatPmtTracker) -> Option<(u16, u8)> {
     let (section, program) = psi.completed_pmt()?;
     parse_pmt_elementary_streams(section, program)?
         .into_iter()
         .find(|stream| is_video_stream_type(stream.stream_type))
-        .map(|stream| stream.pid)
+        .map(|stream| (stream.pid, stream.stream_type))
 }
 
 fn packet_pid(packet: &[u8]) -> u16 {
@@ -733,20 +781,48 @@ fn byte_rate_bps(state: &RingState) -> Option<u64> {
     u64::try_from(bits * 1_000_000_000 / elapsed.as_nanos().max(1)).ok()
 }
 
+/// The boundaries where a cursor can start.
+///
+/// When the ring holds a PAT/PMT boundary that comes just before a video
+/// keyframe, a cursor starts only at such a boundary. A start at another
+/// PAT/PMT boundary is in the middle of a group of pictures, and the decoder
+/// then reports missing reference pictures until the next keyframe. A stream
+/// without a detected keyframe after a PAT/PMT boundary uses all PAT/PMT
+/// boundaries.
+fn resume_boundaries(state: &RingState) -> &VecDeque<u64> {
+    if state.keyframe_boundaries.is_empty() {
+        &state.safe_boundaries
+    } else {
+        &state.keyframe_boundaries
+    }
+}
+
+/// The newest boundary at or after `target` that is not confirmed yet.
+fn resume_candidate(state: &RingState, target: u64) -> Option<u64> {
+    let pending = if state.keyframe_boundaries.is_empty() {
+        None
+    } else {
+        state.pending_keyframe_check
+    };
+    pending
+        .filter(|candidate| *candidate >= target)
+        .or_else(|| {
+            state
+                .psi
+                .candidate_start()
+                .filter(|candidate| *candidate >= target)
+        })
+}
+
 fn safe_resume_position(state: &RingState, target: u64) -> (u64, bool) {
-    if let Some(boundary) = state
-        .safe_boundaries
+    if let Some(boundary) = resume_boundaries(state)
         .iter()
         .copied()
         .find(|boundary| *boundary >= target)
     {
         return (boundary, false);
     }
-    if let Some(candidate) = state
-        .psi
-        .candidate_start()
-        .filter(|candidate| *candidate >= target)
-    {
+    if let Some(candidate) = resume_candidate(state, target) {
         return (candidate, true);
     }
     (state.next_sequence, true)
@@ -978,6 +1054,91 @@ mod tests {
             cursor.next(4).await.unwrap(),
             RingRead::Closed { .. }
         ));
+    }
+
+    /// A video PES start. A keyframe sets the random access indicator.
+    fn video_start(keyframe: bool) -> [u8; MPEG_TS_PACKET_SIZE] {
+        let mut packet = packet(0);
+        packet[1] |= 0x40;
+        packet[3] = 0x30;
+        packet[4] = 1;
+        packet[5] = if keyframe { 0x40 } else { 0x00 };
+        packet[6..10].copy_from_slice(&[0x00, 0x00, 0x01, 0xe0]);
+        packet
+    }
+
+    /// A PAT, a PMT, and a video PES start. Returns the PAT sequence.
+    fn push_group(ring: &MpegTsRing, keyframe: bool) -> u64 {
+        let start = ring.snapshot().next_sequence;
+        ring.push(
+            &[
+                pat_packet().to_vec(),
+                pmt_packet().to_vec(),
+                video_start(keyframe).to_vec(),
+                packets([7, 8]),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        start
+    }
+
+    fn first_read_sequence(cursor: &mut RingCursor) -> u64 {
+        loop {
+            match cursor.try_next(64).unwrap() {
+                Some(RingRead::Packets { first_sequence, .. }) => return first_sequence,
+                Some(RingRead::Lagged { .. }) => {}
+                other => panic!("expected packets, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_viewer_starts_at_the_pat_before_a_keyframe() {
+        let ring = MpegTsRing::new(MpegTsRingConfig::new(64, 64).unwrap());
+        push_group(&ring, false);
+        let keyframe = push_group(&ring, true);
+        push_group(&ring, false);
+        let mut cursor = ring.subscribe_with_pre_roll(usize::MAX);
+        assert_eq!(first_read_sequence(&mut cursor), keyframe);
+    }
+
+    #[test]
+    fn a_lagged_viewer_resumes_at_the_pat_before_a_keyframe() {
+        let ring = MpegTsRing::new(MpegTsRingConfig::new(12, 12).unwrap());
+        push_group(&ring, true);
+        let mut slow = ring.subscribe_with_pre_roll(usize::MAX);
+        // Each group has 6 packets. The ring keeps the last two groups.
+        push_group(&ring, true);
+        push_group(&ring, false);
+        let keyframe = push_group(&ring, true);
+        assert!(matches!(
+            slow.try_next(64).unwrap(),
+            Some(RingRead::Lagged { resume_at, .. }) if resume_at == keyframe
+        ));
+        assert_eq!(first_read_sequence(&mut slow), keyframe);
+    }
+
+    #[test]
+    fn a_viewer_waits_for_the_next_keyframe_boundary() {
+        let ring = MpegTsRing::new(MpegTsRingConfig::new(64, 64).unwrap());
+        push_group(&ring, true);
+        push_group(&ring, false);
+        let mut cursor = ring.subscribe_with_pre_roll(3);
+        assert_eq!(cursor.try_next(64).unwrap(), None);
+        push_group(&ring, false);
+        assert_eq!(cursor.try_next(64).unwrap(), None);
+        let keyframe = push_group(&ring, true);
+        assert_eq!(first_read_sequence(&mut cursor), keyframe);
+    }
+
+    #[test]
+    fn a_stream_without_keyframe_marks_uses_every_pat_pmt_boundary() {
+        let ring = MpegTsRing::new(MpegTsRingConfig::new(64, 64).unwrap());
+        push_group(&ring, false);
+        let second = push_group(&ring, false);
+        let mut cursor = ring.subscribe_with_pre_roll(8);
+        assert_eq!(first_read_sequence(&mut cursor), second);
     }
 
     #[test]

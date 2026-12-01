@@ -1297,7 +1297,7 @@ fn later_timestamp(left: u64, right: u64) -> u64 {
 }
 
 /// True when a video PES start begins a decodable picture.
-fn is_keyframe(packet: &[u8], stream_type: u8) -> bool {
+pub(crate) fn is_keyframe(packet: &[u8], stream_type: u8) -> bool {
     if is_random_access(packet) {
         return true;
     }
