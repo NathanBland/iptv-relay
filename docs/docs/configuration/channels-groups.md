@@ -79,4 +79,8 @@ The `/groups` page provides:
 
 The preview button opens a video element that plays the raw MPEG-TS stream with `mpegts.js`.
 
-The preview endpoint returns the stream URL with a token query parameter. The stream endpoint proxies the MPEG-TS stream through the admin session.
+The preview endpoint returns the stream URL. The stream endpoint proxies the MPEG-TS stream through the admin session.
+
+The preview does not use slates. A browser decoder cannot always continue across the splice from a slate to live media. The preview shows "Connecting to stream" until live media arrives.
+
+After a decode error, the preview starts a new player one time. If the error occurs again, the preview shows the browser error detail.

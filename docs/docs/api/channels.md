@@ -98,7 +98,9 @@ curl http://localhost:8080/api/v1/channels/{channel_id}/preview \
   -H "Authorization: Bearer $IPTV_ADMIN_BOOTSTRAP_TOKEN"
 ```
 
-The endpoint returns the stream URL with a token query parameter and the content type. The endpoint returns `503` when the channel has no active provider stream.
+The endpoint returns the stream URL and the content type. The URL contains no credential. The endpoint returns `503` when the channel has no active provider stream.
+
+The stream endpoint sends only live provider media. It does not send slates. A provider failure gives an HTTP error, for example `502`, `503`, or `504`.
 
 ## Best stream
 

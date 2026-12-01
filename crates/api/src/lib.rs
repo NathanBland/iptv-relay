@@ -4589,10 +4589,12 @@ async fn has_channel_stream(state: &AppState, channel_id: Uuid) -> bool {
     tag = "channels",
     params(("channel_id" = String, Path, description = "Canonical channel UUID")),
     responses(
-        (status = 200, description = "MPEG-TS byte stream", content_type = "video/mp2t"),
+        (status = 200, description = "MPEG-TS byte stream of the live provider media, without slates", content_type = "video/mp2t"),
         (status = 401, body = ProblemDetails),
         (status = 404, body = ProblemDetails),
-        (status = 503, body = ProblemDetails)
+        (status = 502, body = ProblemDetails),
+        (status = 503, body = ProblemDetails),
+        (status = 504, body = ProblemDetails)
     )
 )]
 #[allow(clippy::too_many_lines)]
@@ -4607,7 +4609,32 @@ async fn channel_stream(
     let Some(uuid) = Uuid::parse_str(&channel_id).ok() else {
         return not_found();
     };
-    open_channel_response(&state, uuid, OutputContainer::MpegTs).await
+    open_preview_response(&state, uuid).await
+}
+
+/// Opens the live provider media of a channel for the management preview.
+///
+/// The preview does not use slates. A browser decoder cannot always follow
+/// the splice from a slate to live media, so a provider problem becomes an
+/// HTTP error. The preview shows the error and the operator can retry.
+async fn open_preview_response(state: &AppState, channel_id: Uuid) -> Response {
+    let ChannelSource {
+        spec,
+        provider_stream_id,
+        ..
+    } = match channel_source_spec(state, channel_id).await {
+        Ok(source) => source,
+        Err(response) => return *response,
+    };
+    match state.media.try_open(spec).await {
+        Ok(viewer) => {
+            let catalog = state.catalog_repository.as_ref();
+            passive_capture::spawn_passive_capture(catalog, channel_id, &viewer);
+            rate_capture::spawn_rate_capture(catalog, provider_stream_id, &viewer);
+            mpeg_ts_response(viewer)
+        }
+        Err(error) => session_start_response(error),
+    }
 }
 
 #[utoipa::path(
@@ -12788,6 +12815,57 @@ mod tests {
         for value in response.headers().values() {
             assert!(!value.to_str().unwrap_or_default().contains("super-secret"));
         }
+    }
+
+    #[tokio::test]
+    async fn preview_stream_errors_are_http_errors_without_slates() {
+        let app_state = state();
+        let channel_id = Uuid::now_v7();
+        app_state
+            .catalog
+            .write()
+            .await
+            .channels
+            .push(ChannelRecord {
+                id: channel_id,
+                number: "1".into(),
+                name: "Broken preview".into(),
+                group: None,
+                logo_url: None,
+                enabled: true,
+            });
+        app_state
+            .set_stream_source(ChannelStreamSource {
+                channel_id,
+                provider_pool_id: "provider".into(),
+                source_id: "broken".into(),
+                generation: 1,
+                upstream_url: "not a url?password=super-secret".into(),
+                max_connections: 1,
+                estimated_bitrate_bits_per_second: 8_000_000,
+            })
+            .await;
+
+        let response = router(app_state)
+            .oneshot(
+                Request::get(format!("/api/v1/channels/{channel_id}/stream"))
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The preview does not send a slate. A provider error is an HTTP
+        // error that the browser preview can show.
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = response_text(response).await;
+        // The code depends on the adapter: an HTTP start failure, or an
+        // `FFmpeg` adapter that cannot start on a host without `FFmpeg`.
+        assert!(
+            body.contains("upstream-start-failed") || body.contains("upstream-adapter-failed"),
+            "{body}"
+        );
+        assert!(!body.contains("super-secret"), "{body}");
     }
 
     #[test]

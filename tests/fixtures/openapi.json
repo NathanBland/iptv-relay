@@ -3707,7 +3707,7 @@
       "name": "MIT"
     },
     "title": "iptv-api",
-    "version": "0.4.15"
+    "version": "0.4.19"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -4985,7 +4985,7 @@
             "content": {
               "video/mp2t": {}
             },
-            "description": "MPEG-TS byte stream"
+            "description": "MPEG-TS byte stream of the live provider media, without slates"
           },
           "401": {
             "content": {
@@ -5007,7 +5007,27 @@
             },
             "description": ""
           },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          },
+          "504": {
             "content": {
               "application/json": {
                 "schema": {
