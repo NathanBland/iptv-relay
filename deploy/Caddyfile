@@ -10,6 +10,11 @@
 	handle @sse {
 		reverse_proxy core:8081 {
 			flush_interval -1
+			# A deploy restarts core. Hold each request and try again
+			# until core accepts connections, so that the client does
+			# not get 502 Bad Gateway.
+			lb_try_duration 30s
+			lb_try_interval 250ms
 		}
 	}
 
@@ -17,11 +22,19 @@
 	handle @core {
 		reverse_proxy core:8081 {
 			flush_interval -1
+			# A deploy restarts core. Hold each request and try again
+			# until core accepts connections, so that the client does
+			# not get 502 Bad Gateway.
+			lb_try_duration 30s
+			lb_try_interval 250ms
 		}
 	}
 
 	handle {
 		header Content-Security-Policy "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self' 'unsafe-inline'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:"
-		reverse_proxy web:3000
+		reverse_proxy web:3000 {
+			lb_try_duration 30s
+			lb_try_interval 250ms
+		}
 	}
 }
