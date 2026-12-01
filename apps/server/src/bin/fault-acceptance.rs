@@ -19,8 +19,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use iptv_media::{
-    HttpTsSessionKey, HttpTsSessionManager, HttpTsSourceSpec, MPEG_TS_PACKET_SIZE,
-    MpegTsRingConfig, ProviderSpec, RecoveryPolicy, ViewerStreamError,
+    HttpTsSessionKey, HttpTsSessionManager, HttpTsSourceSpec, InputAdapterPolicy,
+    MPEG_TS_PACKET_SIZE, MpegTsRingConfig, ProviderSpec, RecoveryPolicy, ViewerStreamError,
 };
 use serde::Deserialize;
 use tokio::{task::JoinHandle, time::Instant};
@@ -386,11 +386,14 @@ async fn main() -> Result<()> {
 }
 
 fn source_spec(provider: &str, channel: usize, ring: MpegTsRingConfig) -> HttpTsSourceSpec {
-    HttpTsSourceSpec::new(
+    // This scenario tests the native MPEG-TS fan-out, not the FFmpeg adapter.
+    let mut spec = HttpTsSourceSpec::new(
         HttpTsSessionKey::new("fault-pool", format!("channel-{channel}"), 1),
         format!("{provider}/stream/{channel}.ts"),
         ring,
-    )
+    );
+    spec.set_adapter_policy(InputAdapterPolicy::NativeTs);
+    spec
 }
 
 fn spawn_reader(stream: iptv_media::ViewerByteStream, channel: usize) -> Reader {
