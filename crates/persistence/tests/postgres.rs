@@ -1852,7 +1852,7 @@ async fn reconcile_epg_mappings_by_channel_alias() {
     assert_eq!(programmes.items[0].title, "SportsCenter");
 
     // Verify the mapping method is 'alias'.
-    let mappings = catalog.list_epg_mappings(None, 100, 0).await.unwrap();
+    let mappings = catalog.list_epg_mappings(None, 100, 0, None).await.unwrap();
     let alias_mapping = mappings
         .items
         .iter()
@@ -1899,6 +1899,143 @@ async fn reconcile_epg_mappings_by_channel_alias() {
         .await
         .unwrap();
     transaction.commit().await.unwrap();
+
+    drop(catalog);
+    drop(pool);
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn reconcile_epg_mappings_tolerates_aliases_with_the_same_normalized_name() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let catalog = CatalogRepository::new(pool.clone());
+
+    let account_id = uuid::Uuid::now_v7();
+    let snapshot_id = uuid::Uuid::now_v7();
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO provider_accounts (id, name, source_type, base_url_template) VALUES ($1, 'Duplicate alias account', 'm3u', 'https://provider.test/')",
+    )
+    .bind(account_id)
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO source_snapshots (id, provider_account_id, kind, status, checksum_sha256, byte_count, record_count) VALUES ($1, $2, 'm3u', 'active', $3, 1, 2)",
+    )
+    .bind(snapshot_id)
+    .bind(account_id)
+    .bind(snapshot_id.to_string())
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    for (key, name, number) in [
+        ("arena-prime", "Arena Prime", "300"),
+        ("harbor-net", "Harbor Net", "301"),
+    ] {
+        sqlx::query(
+            "INSERT INTO provider_streams (id, snapshot_id, provider_account_id, stable_key, name, tvg_id, channel_number, url_template, attributes, directives, supported) VALUES ($1, $2, $3, $4, $5, NULL, $6, 'https://provider.test/stream', '{}'::jsonb, '[]'::jsonb, true)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(snapshot_id)
+        .bind(account_id)
+        .bind(key)
+        .bind(name)
+        .bind(number)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    }
+    transaction.commit().await.unwrap();
+    catalog
+        .reconcile_provider_account(account_id)
+        .await
+        .unwrap();
+
+    let epg_source_id = uuid::Uuid::now_v7();
+    let epg_snapshot_id = uuid::Uuid::now_v7();
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO epg_sources (id, name, url_template, enabled) VALUES ($1, 'Duplicate alias guide', 'https://guide.test/g.xml', true)")
+        .bind(epg_source_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO source_snapshots (id, epg_source_id, kind, status, checksum_sha256, byte_count, record_count) VALUES ($1, $2, 'xmltv', 'active', $3, 1, 3)")
+        .bind(epg_snapshot_id)
+        .bind(epg_source_id)
+        .bind(epg_snapshot_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    for (xmltv_id, name) in [
+        ("stadium-one.us", "Stadium One"),
+        ("stadium-two.us", "Stadium Two"),
+        ("coast-one.us", "Coast One"),
+    ] {
+        sqlx::query("INSERT INTO epg_channels (id, source_snapshot_id, epg_source_id, xmltv_id, display_names) VALUES ($1, $2, $3, $4, $5)")
+            .bind(uuid::Uuid::now_v7())
+            .bind(epg_snapshot_id)
+            .bind(epg_source_id)
+            .bind(xmltv_id)
+            .bind(json!([{"value": name}]))
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+    }
+    transaction.commit().await.unwrap();
+
+    // Each pair of aliases normalizes to one channel name. The Arena Prime
+    // pair points to two EPG channels. The Harbor Net pair points to one.
+    for (alias, canonical_name) in [
+        ("Arena Prime", "Stadium One"),
+        ("Arena Prime HD", "Stadium Two"),
+        ("Harbor Net", "Coast One"),
+        ("Harbor Net HD", "Coast One HD"),
+    ] {
+        catalog
+            .create_channel_alias(&iptv_persistence::CreateChannelAliasInput {
+                canonical_name: canonical_name.to_owned(),
+                alias: alias.to_owned(),
+                country: None,
+                category: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    catalog
+        .reconcile_epg_mappings()
+        .await
+        .expect("duplicate normalized aliases must not fail reconciliation");
+
+    let mappings = catalog.list_epg_mappings(None, 100, 0, None).await.unwrap();
+    let alias_method = |channel_name: &str| {
+        mappings
+            .items
+            .iter()
+            .find(|mapping| mapping.channel_name == channel_name)
+            .map(|mapping| mapping.method.clone())
+    };
+    assert_eq!(
+        alias_method("Harbor Net").as_deref(),
+        Some("alias"),
+        "aliases that agree on one EPG channel should map the channel"
+    );
+    assert_ne!(
+        alias_method("Arena Prime").as_deref(),
+        Some("alias"),
+        "aliases that disagree should not apply an alias mapping"
+    );
+
+    // A second run must also succeed.
+    catalog.reconcile_epg_mappings().await.unwrap();
 
     drop(catalog);
     drop(pool);
@@ -3400,6 +3537,7 @@ async fn catalog_browse_and_manual_mapping_queries_work() {
             search: Some(suffix.to_string()),
             group: Some(group_name.clone()),
             enabled: Some(true),
+            provider_id: None,
             limit: Some(5),
             offset: Some(0),
         })
@@ -3409,7 +3547,7 @@ async fn catalog_browse_and_manual_mapping_queries_work() {
     assert_eq!(page.items[0].id, channel_id);
     assert!(!page.items[0].epg_mapped);
 
-    let groups = catalog.list_groups().await.unwrap();
+    let groups = catalog.list_groups(None).await.unwrap();
     let group = groups.iter().find(|row| row.name == group_name).unwrap();
     assert_eq!(group.channel_count, 1);
     assert_eq!(group.enabled_count, 1);
@@ -3438,6 +3576,7 @@ async fn catalog_browse_and_manual_mapping_queries_work() {
             from: None,
             search: Some(suffix.to_string()),
             now: Some(reference_now),
+            provider_id: None,
             limit: Some(5),
             offset: Some(0),
         })
@@ -3474,7 +3613,10 @@ async fn catalog_browse_and_manual_mapping_queries_work() {
         1
     );
     assert_eq!(
-        catalog.set_group_enabled(&group_name, true).await.unwrap(),
+        catalog
+            .set_group_enabled(&group_name, true, None)
+            .await
+            .unwrap(),
         1
     );
     catalog
@@ -4435,6 +4577,45 @@ async fn source_configuration_and_job_management_work() {
         .unwrap();
     assert_eq!(listed_provider.max_connections, 4);
     assert_eq!(listed_provider.timezone, "America/Denver");
+    assert!(listed_provider.enabled);
+
+    // A disabled source stays in the list, but it does not refresh.
+    sources
+        .update_source(
+            guide.source.id,
+            &SourceUpdate {
+                enabled: Some(false),
+                ..SourceUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    let listed_guide = sources
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|source| source.id == guide.source.id)
+        .expect("a disabled source stays in the source list");
+    assert!(!listed_guide.enabled);
+    assert!(
+        !sources
+            .list_due_sources()
+            .await
+            .unwrap()
+            .iter()
+            .any(|source| source.id == guide.source.id)
+    );
+    sources
+        .update_source(
+            guide.source.id,
+            &SourceUpdate {
+                enabled: Some(true),
+                ..SourceUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(
         sources
             .load_for_job(provider.source.id)
@@ -4995,11 +5176,14 @@ async fn catalog_lineup_and_remaining_read_queries_work() {
         1
     );
     assert_eq!(
-        catalog.set_group_enabled(&group_name, false).await.unwrap(),
+        catalog
+            .set_group_enabled(&group_name, false, None)
+            .await
+            .unwrap(),
         2
     );
-    assert_eq!(catalog.set_all_groups_enabled(true).await.unwrap(), 2);
-    assert_eq!(catalog.list_groups().await.unwrap()[0].enabled_count, 2);
+    assert_eq!(catalog.set_all_groups_enabled(true, None).await.unwrap(), 2);
+    assert_eq!(catalog.list_groups(None).await.unwrap()[0].enabled_count, 2);
 
     let template = catalog
         .create_lineup_template(
@@ -5060,21 +5244,24 @@ async fn catalog_lineup_and_remaining_read_queries_work() {
         .set_manual_epg_mapping(channel_id, epg_channel_id, "lineup-test")
         .await
         .unwrap();
-    let mapping_page = catalog.list_epg_mappings(None, 0, -1).await.unwrap();
+    let mapping_page = catalog.list_epg_mappings(None, 0, -1, None).await.unwrap();
     assert_eq!(mapping_page.total, 1);
     assert_eq!(mapping_page.items[0].epg_channel_id, epg_channel_id);
     let applied_page = catalog
-        .list_epg_mappings(Some("manual"), 5000, 0)
+        .list_epg_mappings(Some("manual"), 5000, 0, None)
         .await
         .unwrap();
     assert_eq!(applied_page.items.len(), 1);
     let unmapped = catalog
-        .list_unmapped_channels(Some("lineup"), 0, -1)
+        .list_unmapped_channels(Some("lineup"), 0, -1, None)
         .await
         .unwrap();
     assert!(unmapped.items.is_empty());
     catalog.remove_epg_mapping(channel_id).await.unwrap();
-    let unmapped = catalog.list_unmapped_channels(None, 5000, 0).await.unwrap();
+    let unmapped = catalog
+        .list_unmapped_channels(None, 5000, 0, None)
+        .await
+        .unwrap();
     assert!(unmapped.items.iter().any(|row| row.id == channel_id));
     let searched = catalog
         .search_epg_channels(&suffix.to_string(), 0)
@@ -5533,7 +5720,7 @@ async fn reconcile_epg_mappings_preserve_manual_bindings() {
     // Run the automatic EPG reconcile. The manual binding must survive.
     let stats = catalog.reconcile_epg_mappings().await.unwrap();
     let mappings = catalog
-        .list_epg_mappings(Some("manual"), 100, 0)
+        .list_epg_mappings(Some("manual"), 100, 0, None)
         .await
         .unwrap();
     let manual = mappings
@@ -7857,6 +8044,103 @@ async fn postgres_concurrent_migrations_finish_and_repair_invalid_indexes() {
     .await
     .unwrap();
     assert_eq!(recorded, 1);
+
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+async fn provider_filter_limits_channels_groups_and_group_changes() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let catalog = CatalogRepository::new(pool.clone());
+    let suffix = uuid::Uuid::now_v7();
+    let (account_id, _snapshot_id, stream_id) = insert_probe_stream(&pool, suffix).await;
+    let linked = insert_test_channel(&pool, &format!("Linked {suffix}"), "pf-1").await;
+    let other = insert_test_channel(&pool, &format!("Other {suffix}"), "pf-2").await;
+    sqlx::query(
+        "INSERT INTO channel_streams (channel_id, provider_stream_id, priority) VALUES ($1, $2, 0)",
+    )
+    .bind(linked)
+    .bind(stream_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE channels SET enabled = true WHERE id = ANY($1)")
+        .bind(vec![linked, other])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let page = catalog
+        .list_channels(iptv_persistence::ChannelQuery {
+            provider_id: Some(account_id),
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, linked);
+    let account_name: String =
+        sqlx::query_scalar("SELECT name FROM provider_accounts WHERE id = $1")
+            .bind(account_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(page.items[0].provider_names, vec![account_name]);
+
+    let all = catalog
+        .list_channels(iptv_persistence::ChannelQuery {
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let unlinked = all.items.iter().find(|row| row.id == other).unwrap();
+    assert!(unlinked.provider_names.is_empty());
+
+    let unknown = catalog
+        .list_channels(iptv_persistence::ChannelQuery {
+            provider_id: Some(uuid::Uuid::now_v7()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(unknown.total, 0);
+
+    let groups = catalog.list_groups(Some(account_id)).await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "sports");
+    assert_eq!(groups[0].channel_count, 1);
+
+    assert_eq!(
+        catalog
+            .set_group_enabled("sports", false, Some(account_id))
+            .await
+            .unwrap(),
+        1
+    );
+    let enabled: Vec<(uuid::Uuid, bool)> = sqlx::query_as(
+        "SELECT id, enabled FROM channels WHERE id = ANY($1) ORDER BY channel_number",
+    )
+    .bind(vec![linked, other])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(enabled, vec![(linked, false), (other, true)]);
+
+    assert_eq!(
+        catalog
+            .set_all_groups_enabled(true, Some(account_id))
+            .await
+            .unwrap(),
+        1
+    );
 
     drop(database);
     drop_isolated_schema(&admin, &schema).await;

@@ -77,11 +77,14 @@ Do not put tokens or provider URLs in the result table. Write `/out/<token>/` in
 1. Stop the test source.
 2. Start the test channel on the client.
 3. Look for the retry slate.
-4. Wait 60 seconds.
-5. Make sure that the relay log shows retries at 1, 2, 4, 8, 16, and 30 second intervals.
-6. Start the test source.
-7. Wait for live media.
-8. Record the time from the source start to the first live frame.
+4. If the input adapter is FFmpeg or VLC, make sure that the client does not show a blank picture before the retry slate.
+5. Wait 60 seconds.
+6. Make sure that the relay log shows retries at 1, 2, 4, 8, 16, and 30 second intervals.
+7. Start the test source.
+8. Wait for live media.
+9. Record the time from the source start to the first live frame.
+
+An adapter process can start and then fail before it sends media. The session then writes null keepalive packets while it restarts the process. The relay does not send these packets as live media. It shows the retry slate.
 
 ### T4: Busy slate to retry slate, then to live media
 

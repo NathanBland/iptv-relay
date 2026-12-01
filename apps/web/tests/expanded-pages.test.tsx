@@ -147,11 +147,60 @@ describe('expanded management pages', () => {
     expect(screen.getByText('partial')).toBeInTheDocument()
     const partial = screen.getByText('Partial group').closest('.rounded-xl') as HTMLElement
     await userEvent.click(within(partial).getByRole('button', { name: 'Enable all' }))
-    await waitFor(() => expect(toggle).toHaveBeenCalledWith('Partial group', true))
+    await waitFor(() => expect(toggle).toHaveBeenCalledWith('Partial group', true, undefined))
     await userEvent.click(screen.getByRole('button', { name: 'Disable all groups' }))
-    await waitFor(() => expect(bulk).toHaveBeenCalledWith(false))
+    await waitFor(() => expect(bulk).toHaveBeenCalledWith(false, undefined))
     await userEvent.type(screen.getByPlaceholderText('Search by group name'), 'missing')
-    expect(screen.getByText('No groups match your search.')).toBeInTheDocument()
+    expect(screen.getByText('No groups match your filters.')).toBeInTheDocument()
+  })
+
+  it('filters groups by enabled, partial, and disabled state', async () => {
+    const client = new MockIptvApiClient()
+    vi.spyOn(client, 'getGroups').mockResolvedValue([
+      { name: 'Enabled group', channelCount: 2, enabledCount: 2 },
+      { name: 'Disabled group', channelCount: 3, enabledCount: 0 },
+      { name: 'Partial group', channelCount: 4, enabledCount: 2 },
+    ])
+    renderWithQuery(<GroupsPage client={client} />)
+    expect(await screen.findByText('Partial group')).toBeInTheDocument()
+    const pick = async (label: string) => {
+      await userEvent.click(screen.getByRole('button', { name: 'Filter by group state' }))
+      await userEvent.click(screen.getByRole('option', { name: new RegExp(`^${label}`) }).querySelector('button')!)
+    }
+    await pick('Partially enabled')
+    expect(screen.getByText('Partial group')).toBeInTheDocument()
+    expect(screen.queryByText('Enabled group')).not.toBeInTheDocument()
+    expect(screen.queryByText('Disabled group')).not.toBeInTheDocument()
+    await pick('Disabled')
+    expect(screen.getByText('Disabled group')).toBeInTheDocument()
+    expect(screen.queryByText('Partial group')).not.toBeInTheDocument()
+    await pick('Enabled')
+    expect(screen.getByText('Enabled group')).toBeInTheDocument()
+    expect(screen.queryByText('Disabled group')).not.toBeInTheDocument()
+    await pick('All states')
+    expect(screen.getByText('Disabled group')).toBeInTheDocument()
+    expect(screen.getByText('Partial group')).toBeInTheDocument()
+  })
+
+  it('scopes groups and group changes to the selected provider', async () => {
+    const client = new MockIptvApiClient()
+    const provider = mockSources.find((source) => source.kind !== 'XMLTV')!
+    const getGroups = vi.spyOn(client, 'getGroups').mockResolvedValue([{ name: 'Sports', channelCount: 2, enabledCount: 1 }])
+    const toggle = vi.spyOn(client, 'setGroupEnabled').mockResolvedValue({ ok: true, message: 'Done.' })
+    const bulk = vi.spyOn(client, 'setAllGroupsEnabled').mockResolvedValue({ ok: true, message: 'Done.' })
+    renderWithQuery(<GroupsPage client={client} />)
+    expect(await screen.findByText('Sports')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Filter by provider' }))
+    await userEvent.click(screen.getByRole('option', { name: new RegExp(provider.name) }).querySelector('button')!)
+    await waitFor(() => expect(getGroups).toHaveBeenCalledWith(provider.id))
+    const sports = screen.getByText('Sports').closest('.rounded-xl') as HTMLElement
+    await userEvent.click(within(sports).getByRole('button', { name: 'Enable all' }))
+    await waitFor(() => expect(toggle).toHaveBeenCalledWith('Sports', true, provider.id))
+    await userEvent.click(screen.getByRole('button', { name: 'Disable all groups' }))
+    await waitFor(() => expect(bulk).toHaveBeenCalledWith(false, provider.id))
+    await userEvent.click(screen.getByRole('button', { name: 'Filter by provider' }))
+    await userEvent.click(screen.getByRole('option', { name: 'All providers' }).querySelector('button')!)
+    await waitFor(() => expect(getGroups).toHaveBeenLastCalledWith(undefined))
   })
 
   it('filters, pages, and changes channel and group visibility', async () => {
@@ -173,7 +222,7 @@ describe('expanded management pages', () => {
     await userEvent.click(screen.getByRole('option', { name: /Sports/ }).querySelector('button')!)
     expect(screen.getByRole('button', { name: 'Enable all' })).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Disable all' }))
-    await waitFor(() => expect(groupToggle).toHaveBeenCalledWith('Sports', false))
+    await waitFor(() => expect(groupToggle).toHaveBeenCalledWith('Sports', false, undefined))
     await userEvent.click(screen.getByRole('button', { name: 'Filter by enabled state' }))
     await userEvent.click(screen.getByRole('option', { name: 'Disabled' }).querySelector('button')!)
     await userEvent.type(screen.getByLabelText('Search channels'), 'NBA')
@@ -221,7 +270,7 @@ describe('expanded management pages', () => {
     await userEvent.type(within(dialog).getByLabelText('Timezone'), 'America/Denver')
     await userEvent.click(within(dialog).getByRole('checkbox'))
     await userEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }))
-    await waitFor(() => expect(update).toHaveBeenCalledWith('source-guide', { maxConnections: 3, timezone: 'America/Denver', enabled: false }))
+    await waitFor(() => expect(update).toHaveBeenCalledWith('source-guide', { maxConnections: 3, timezone: 'America/Denver', enabled: false, alternativeBaseUrls: [] }))
 
     await userEvent.click(screen.getByRole('button', { name: 'Sync Front Range tuner' }))
     await waitFor(() => expect(sync).toHaveBeenCalledWith('source-local'))
@@ -280,7 +329,7 @@ describe('expanded management pages', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Remove mapping for Channel low' }))
     await waitFor(() => expect(remove).toHaveBeenCalledWith('low'))
     await userEvent.click(screen.getByRole('button', { name: 'Next' }))
-    await waitFor(() => expect(getMappings).toHaveBeenCalledWith('applied', 50, 50))
+    await waitFor(() => expect(getMappings).toHaveBeenCalledWith('applied', 50, 50, undefined))
     await userEvent.click(screen.getByRole('button', { name: 'Prev' }))
 
     await userEvent.click(screen.getByRole('button', { name: 'Needs review' }))
@@ -417,7 +466,7 @@ describe('expanded management pages', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Unmapped' }))
     expect(await screen.findByText('KUSA Denver')).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Search unmapped channels'), { target: { value: 'local' } })
-    await waitFor(() => expect(getUnmapped).toHaveBeenCalledWith('local', 50, 0))
+    await waitFor(() => expect(getUnmapped).toHaveBeenCalledWith('local', 50, 0, undefined))
     const kusaRow = (await screen.findByText('KUSA Denver')).closest('tr')!
     await userEvent.click(within(kusaRow).getByRole('button', { name: 'Link' }))
     const epgSearch = screen.getByLabelText('Search EPG channels')
@@ -911,5 +960,21 @@ describe('expanded management pages', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Cancel sync' }))
     expect(await screen.findByText('Cancel endpoint offline.')).toBeInTheDocument()
     expect(cancel).toHaveBeenCalledWith('source-queued')
+  })
+
+  it('keeps a disabled source in the list and blocks its sync', async () => {
+    const client = new MockIptvApiClient()
+    vi.spyOn(client, 'getSources').mockResolvedValue([
+      { ...mockSources[0]!, id: 'source-disabled', name: 'Paused provider', enabled: false, state: 'degraded' },
+    ])
+    const sync = vi.spyOn(client, 'triggerSourceSync')
+    renderWithQuery(<SourcesPage client={client} />)
+    expect(await screen.findByText('Paused provider')).toBeInTheDocument()
+    expect(screen.getByText('Disabled')).toBeInTheDocument()
+    const syncButton = screen.getByRole('button', { name: 'Sync Paused provider' })
+    expect(syncButton).toBeDisabled()
+    await userEvent.click(syncButton)
+    expect(sync).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Edit Paused provider' })).toBeEnabled()
   })
 })

@@ -224,6 +224,24 @@ impl RingRateReader {
     pub fn rates(&self) -> Option<StreamRates> {
         self.inner.upgrade()?.state.lock().meter.rates()
     }
+
+    /// A rough mean bitrate over all media in the ring. `None` when the ring
+    /// is gone or has less than `min_media` of media.
+    pub fn early_bits_per_second(&self, min_media: Duration) -> Option<u64> {
+        self.inner
+            .upgrade()?
+            .state
+            .lock()
+            .meter
+            .early_bits_per_second(min_media)
+    }
+
+    /// Returns true when the ring is gone. A gone ring never reports rates
+    /// again.
+    #[must_use]
+    pub fn is_gone(&self) -> bool {
+        self.inner.strong_count() == 0
+    }
 }
 
 /// One reader's independent position in the ring.
@@ -425,6 +443,11 @@ impl MpegTsRing {
         drop(state);
         self.inner.changed.notify_waiters();
         Ok(generation)
+    }
+
+    /// The capacity and pre-roll of this ring.
+    pub fn config(&self) -> MpegTsRingConfig {
+        self.inner.config
     }
 
     /// Marks the current generation closed and wakes waiting cursors.

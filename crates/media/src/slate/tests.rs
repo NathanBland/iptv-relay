@@ -419,6 +419,7 @@ fn status(buffered: bool, lead_ms: Option<u64>) -> ViewerStartupStatus {
         buffered,
         lead: lead_ms.map(Duration::from_millis),
         closed: false,
+        failed: false,
     }
 }
 
@@ -487,9 +488,34 @@ fn viewers_without_media_fail_after_the_limit() {
         buffered: true,
         lead: Some(Duration::from_secs(10)),
         closed: true,
+        failed: false,
     };
     assert_eq!(
         viewer_readiness(target, closed, Duration::ZERO),
+        Readiness::Failed
+    );
+}
+
+#[test]
+fn viewers_with_a_session_failure_fail_even_with_buffered_packets() {
+    // After a provider failure the session writes null keepalive packets.
+    // They make the viewer look buffered, but they are not live media.
+    let failed = ViewerStartupStatus {
+        failed: true,
+        ..status(true, None)
+    };
+    for target in [Duration::ZERO, Duration::from_secs(5)] {
+        assert_eq!(
+            viewer_readiness(target, failed, Duration::ZERO),
+            Readiness::Failed
+        );
+    }
+    let failed_with_lead = ViewerStartupStatus {
+        failed: true,
+        ..status(true, Some(10_000))
+    };
+    assert_eq!(
+        viewer_readiness(Duration::from_secs(5), failed_with_lead, Duration::ZERO),
         Readiness::Failed
     );
 }
@@ -590,6 +616,11 @@ fn buffered_viewers_wait_longer_before_a_slate() {
         ..status(true, Some(1_000))
     };
     assert_eq!(grace_limit(deadline, closed), deadline);
+    let failed = ViewerStartupStatus {
+        failed: true,
+        ..status(true, Some(1_000))
+    };
+    assert_eq!(grace_limit(deadline, failed), deadline);
 }
 
 fn argument_strings(kind: SlateKind, countdown: u32, profile: &SlateProfile) -> Vec<String> {

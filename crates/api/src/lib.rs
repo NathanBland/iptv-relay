@@ -39,7 +39,10 @@ use iptv_media::{
     HttpTsSourceSpec, InputAdapterPolicy, MatroskaBitrates, MpegTsRingConfig, PoolSnapshot,
     ProviderSpec, RecoveryPolicy, SessionFailureKind, SessionStartError, SessionState, SlotLease,
     ViewerHandle,
-    slate::{MeasuredStreamProfile, SlateOptions, SlateProfile, SlatedOpen, open_with_slates},
+    slate::{
+        MeasuredStreamProfile, Readiness, SlateOptions, SlateProfile, SlatedOpen, open_with_slates,
+        start_lead_target, viewer_readiness,
+    },
     spawn_matroska_remux_with_report,
 };
 use iptv_persistence::{
@@ -194,7 +197,7 @@ impl AppState {
             tuner_count: config.tuner_count,
             runtime_versions: config.runtime_versions,
             started_at: Instant::now(),
-            media: HttpTsSessionManager::new(reqwest::Client::new()),
+            media: HttpTsSessionManager::new(iptv_media::provider_http_client()),
             internal_reservations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             internal_token_hash: token_hash(&config.admin_bootstrap_token),
             source_repository,
@@ -585,6 +588,8 @@ struct ChannelResponse {
     output_name: String,
     /// Operator override. Null when none is set.
     name_override: Option<String>,
+    /// Names of the providers that supply the channel streams.
+    providers: Vec<String>,
     group: String,
     tvg_id: String,
     streams: usize,
@@ -643,6 +648,8 @@ struct PageQuery {
     enabled: Option<bool>,
     #[serde(default)]
     channel_id: Option<Uuid>,
+    #[serde(default)]
+    provider_id: Option<Uuid>,
     #[serde(default)]
     limit: Option<i64>,
     #[serde(default)]
@@ -3860,7 +3867,7 @@ impl SourceSyncStatusResponse {
         (status = 401, body = ProblemDetails),
         (status = 403, body = ProblemDetails),
         (status = 404, body = ProblemDetails),
-        (status = 409, body = ProblemDetails, description = "A refresh job is already queued or running"),
+        (status = 409, body = ProblemDetails, description = "A refresh job is already queued or running, or the source is disabled"),
         (status = 503, body = ProblemDetails, description = "Persistence layer unavailable")
     )
 )]
@@ -3893,8 +3900,17 @@ async fn trigger_source_sync(
         Ok(sources) => sources,
         Err(error) => return persistence_error_response(error),
     };
-    if !sources.iter().any(|s| s.id == source_id) {
+    let Some(source) = sources.iter().find(|s| s.id == source_id) else {
         return not_found();
+    };
+    if !source.enabled {
+        return ProblemDetails::new(
+            StatusCode::CONFLICT,
+            "source-disabled",
+            "The source is disabled",
+            "enable the source before you trigger a refresh",
+        )
+        .response();
     }
 
     match job_repository
@@ -4156,15 +4172,19 @@ async fn update_source(
     }
 }
 
-#[utoipa::path(get, path = "/api/v1/groups", tag = "channels", responses((status = 200, body = [GroupResponse])))]
-async fn list_groups(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[utoipa::path(get, path = "/api/v1/groups", tag = "channels", params(("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account")), responses((status = 200, body = [GroupResponse])))]
+async fn list_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<PageQuery>,
+) -> Response {
     if let Some(response) = require_admin(&state, &headers) {
         return response;
     }
     let Some(catalog) = &state.catalog_repository else {
         return persistence_unavailable();
     };
-    match catalog.list_groups().await {
+    match catalog.list_groups(query.provider_id).await {
         Ok(groups) => Json(
             groups
                 .iter()
@@ -4426,7 +4446,7 @@ async fn close_dead_letter(
     }
 }
 
-#[utoipa::path(get, path = "/api/v1/channels", tag = "channels", params(("search" = Option<String>, Query, description = "Case-insensitive name or group fragment"), ("group" = Option<String>, Query, description = "Exact group name"), ("enabled" = Option<bool>, Query, description = "Filter by enabled state"), ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"), ("offset" = Option<i64>, Query, description = "Zero-based page offset")), responses((status = 200, body = ChannelPageResponse)))]
+#[utoipa::path(get, path = "/api/v1/channels", tag = "channels", params(("search" = Option<String>, Query, description = "Case-insensitive name or group fragment"), ("group" = Option<String>, Query, description = "Exact group name"), ("enabled" = Option<bool>, Query, description = "Filter by enabled state"), ("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account"), ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"), ("offset" = Option<i64>, Query, description = "Zero-based page offset")), responses((status = 200, body = ChannelPageResponse)))]
 async fn list_channels(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4440,6 +4460,7 @@ async fn list_channels(
             search: query.search,
             group: query.group,
             enabled: query.enabled,
+            provider_id: query.provider_id,
             limit: query.limit,
             offset: query.offset,
         };
@@ -4467,6 +4488,7 @@ async fn list_channels(
                 provider_name: channel.name.clone(),
                 output_name: channel.name.clone(),
                 name_override: None,
+                providers: Vec::new(),
                 group: channel
                     .group
                     .clone()
@@ -4504,6 +4526,7 @@ fn channel_response_from_row(row: &iptv_persistence::ChannelRow) -> ChannelRespo
         provider_name: row.provider_name.clone(),
         output_name: row.output_name.clone(),
         name_override: row.name_override.clone(),
+        providers: row.provider_names.clone(),
         group: row.group_name.clone(),
         tvg_id: row.channel_number.clone(),
         streams: usize::try_from(row.stream_count).unwrap_or(usize::MAX),
@@ -4598,10 +4621,12 @@ async fn has_channel_stream(state: &AppState, channel_id: Uuid) -> bool {
     tag = "channels",
     params(("channel_id" = String, Path, description = "Canonical channel UUID")),
     responses(
-        (status = 200, description = "MPEG-TS byte stream", content_type = "video/mp2t"),
+        (status = 200, description = "MPEG-TS byte stream of the live provider media, without slates", content_type = "video/mp2t"),
         (status = 401, body = ProblemDetails),
         (status = 404, body = ProblemDetails),
-        (status = 503, body = ProblemDetails)
+        (status = 502, body = ProblemDetails),
+        (status = 503, body = ProblemDetails),
+        (status = 504, body = ProblemDetails)
     )
 )]
 #[allow(clippy::too_many_lines)]
@@ -4616,7 +4641,92 @@ async fn channel_stream(
     let Some(uuid) = Uuid::parse_str(&channel_id).ok() else {
         return not_found();
     };
-    open_channel_response(&state, uuid, OutputContainer::MpegTs).await
+    open_preview_response(&state, uuid).await
+}
+
+/// The interval of the readiness checks of a preview viewer.
+const PREVIEW_READINESS_POLL: Duration = Duration::from_millis(125);
+
+/// Opens the live provider media of a channel for the management preview.
+///
+/// The preview does not use slates. A browser decoder cannot always follow
+/// the splice from a slate to live media, so a provider problem becomes an
+/// HTTP error. The preview shows the error and the operator can retry.
+///
+/// An adapter process can start and then fail before it sends media. The
+/// function therefore waits for live media with the readiness check of the
+/// slate path before it sends the response headers. The readiness check
+/// fails when the session records a provider failure after the viewer
+/// attached, so null keepalive packets do not count as live media.
+async fn open_preview_response(state: &AppState, channel_id: Uuid) -> Response {
+    let ChannelSource {
+        spec,
+        provider_stream_id,
+        ..
+    } = match channel_source_spec(state, channel_id).await {
+        Ok(source) => source,
+        Err(response) => return *response,
+    };
+    let target = start_lead_target(spec.viewer_delay());
+    let tracker = stream_sessions::StreamSessionTracker::start(
+        Arc::clone(&state.stream_sessions),
+        channel_id,
+        OutputContainer::MpegTs.extension(),
+        provider_stream_id,
+    );
+    let viewer = match state.media.try_open(spec).await {
+        Ok(viewer) => viewer,
+        Err(error) => {
+            tracker.fail(&error.to_string());
+            return session_start_response(error);
+        }
+    };
+    let catalog = state.catalog_repository.as_ref();
+    passive_capture::spawn_passive_capture(catalog, channel_id, &viewer);
+    rate_capture::spawn_rate_capture(catalog, provider_stream_id, &viewer);
+
+    let since = tokio::time::Instant::now();
+    loop {
+        let status = viewer.startup_status();
+        match viewer_readiness(target, status, since.elapsed()) {
+            Readiness::Ready => {
+                let stream = tracker.tap_viewer(viewer.into_byte_stream());
+                return mpeg_ts_body_response(Body::from_stream(tracker.body(stream)));
+            }
+            Readiness::Failed => {
+                let failed = status.closed || status.failed;
+                tracker.fail(if failed {
+                    "the provider session failed before it sent media"
+                } else {
+                    "the provider sent no media before the startup limit"
+                });
+                return preview_start_failed_response(failed);
+            }
+            Readiness::Waiting { .. } => tokio::time::sleep(PREVIEW_READINESS_POLL).await,
+        }
+    }
+}
+
+/// Returns the error of a preview viewer that failed before live media.
+///
+/// `failed` is true when the provider session failed or closed. Otherwise the
+/// viewer reached the no-media limit of the readiness check.
+fn preview_start_failed_response(failed: bool) -> Response {
+    if failed {
+        retryable_problem(
+            StatusCode::BAD_GATEWAY,
+            "upstream-failed-before-media",
+            "Upstream stream failed before media",
+            "the provider session failed before it sent media",
+        )
+    } else {
+        retryable_problem(
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream-no-media",
+            "Upstream sent no media",
+            "the provider sent no media before the startup limit",
+        )
+    }
 }
 
 #[utoipa::path(
@@ -4685,6 +4795,9 @@ async fn create_channel(
 #[serde(rename_all = "camelCase")]
 struct SetEnabledRequest {
     enabled: bool,
+    /// Limit a group change to channels with a stream from this provider account.
+    #[serde(default)]
+    provider_id: Option<Uuid>,
 }
 
 #[utoipa::path(
@@ -4820,7 +4933,7 @@ async fn set_group_enabled(
     }
     if let Some(catalog) = &state.catalog_repository {
         match catalog
-            .set_group_enabled(&group_name, request.enabled)
+            .set_group_enabled(&group_name, request.enabled, request.provider_id)
             .await
         {
             Ok(count) => {
@@ -4871,7 +4984,10 @@ async fn set_all_groups_enabled(
         return response;
     }
     if let Some(catalog) = &state.catalog_repository {
-        match catalog.set_all_groups_enabled(request.enabled).await {
+        match catalog
+            .set_all_groups_enabled(request.enabled, request.provider_id)
+            .await
+        {
             Ok(count) => {
                 return Json(SaveResult {
                     ok: true,
@@ -4900,7 +5016,7 @@ async fn set_all_groups_enabled(
     .into_response()
 }
 
-#[utoipa::path(get, path = "/api/v1/programmes", tag = "guide", params(("channelId" = Option<Uuid>, Query, description = "Restrict to one canonical channel"), ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"), ("offset" = Option<i64>, Query, description = "Zero-based page offset")), responses((status = 200, body = ProgrammePageResponse)))]
+#[utoipa::path(get, path = "/api/v1/programmes", tag = "guide", params(("channelId" = Option<Uuid>, Query, description = "Restrict to one canonical channel"), ("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account"), ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"), ("offset" = Option<i64>, Query, description = "Zero-based page offset")), responses((status = 200, body = ProgrammePageResponse)))]
 async fn list_programmes(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4915,6 +5031,7 @@ async fn list_programmes(
             from: None,
             search: query.search,
             now: Some(Timestamp::now()),
+            provider_id: query.provider_id,
             limit: query.limit,
             offset: query.offset,
         };
@@ -5292,6 +5409,7 @@ async fn rollback_reconciliation(
     tag = "guide",
     params(
         ("reviewStatus" = Option<String>, Query, description = "Filter by review status: applied, review, rejected, manual"),
+        ("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account"),
         ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"),
         ("offset" = Option<i64>, Query, description = "Zero-based page offset")
     ),
@@ -5317,8 +5435,11 @@ async fn list_epg_mappings(
         .get("offset")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
+    let provider_id = params
+        .get("providerId")
+        .and_then(|v| Uuid::parse_str(v).ok());
     match catalog
-        .list_epg_mappings(review_status, limit, offset)
+        .list_epg_mappings(review_status, limit, offset, provider_id)
         .await
     {
         Ok(page) => Json(EpgMappingPageResponse {
@@ -5338,6 +5459,7 @@ async fn list_epg_mappings(
     tag = "guide",
     params(
         ("search" = Option<String>, Query, description = "Search by channel name"),
+        ("providerId" = Option<Uuid>, Query, description = "Keep only channels with a stream from this provider account"),
         ("limit" = Option<i64>, Query, description = "Page size, 1-500, default 100"),
         ("offset" = Option<i64>, Query, description = "Zero-based page offset")
     ),
@@ -5363,7 +5485,13 @@ async fn list_unmapped_channels(
         .get("offset")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    match catalog.list_unmapped_channels(search, limit, offset).await {
+    let provider_id = params
+        .get("providerId")
+        .and_then(|v| Uuid::parse_str(v).ok());
+    match catalog
+        .list_unmapped_channels(search, limit, offset, provider_id)
+        .await
+    {
         Ok(page) => Json(UnmappedChannelPageResponse {
             total: page.total,
             limit,
@@ -7325,6 +7453,42 @@ struct ChannelSource {
     measured_bits_per_second: Option<u64>,
 }
 
+/// The longest time that a Matroska open waits for the live ring to measure
+/// its bitrate when no stored measurement exists.
+const LIVE_RATE_WAIT: Duration = Duration::from_secs(5);
+/// The least media that the early bitrate estimate needs at the end of the
+/// wait. A full measurement needs about 10 media seconds, and a cold provider
+/// connection often sends less than that in the wait.
+const LIVE_RATE_MIN_MEDIA: Duration = Duration::from_secs(2);
+/// The total bitrate that a direct Matroska open tags when the ring measures
+/// nothing in the wait. This value is less than the Jellyfin width estimate
+/// (20 Mbit/s at 1080p), so Jellyfin does not transcode for bandwidth.
+const LIVE_RATE_FALLBACK_BITS_PER_SECOND: u64 = 8_000_000;
+/// How often a Matroska open reads the live ring while it waits.
+const LIVE_RATE_POLL: Duration = Duration::from_millis(100);
+
+/// Returns the mean bitrate that the live ring measured within `wait`. At the
+/// end of the wait, returns the early estimate of the ring. Returns `None`
+/// when the ring has less than [`LIVE_RATE_MIN_MEDIA`] of media.
+///
+/// A client probe caches the first `BPS` tag that it reads. Jellyfin keeps that
+/// probe for the channel, so a first open without a tag makes Jellyfin use its
+/// width estimate (20 Mbit/s at 1080p) for every later open. Some providers
+/// send media at real time from connect, so a full measurement can take about
+/// 10 seconds.
+async fn live_bits_per_second(reader: &iptv_media::RingRateReader, wait: Duration) -> Option<u64> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if let Some(rates) = reader.rates() {
+            return Some(rates.average_bits_per_second).filter(|bits| *bits > 0);
+        }
+        if reader.is_gone() || tokio::time::Instant::now() >= deadline {
+            return reader.early_bits_per_second(LIVE_RATE_MIN_MEDIA);
+        }
+        tokio::time::sleep(LIVE_RATE_POLL).await;
+    }
+}
+
 async fn open_channel_response(
     state: &AppState,
     channel_id: Uuid,
@@ -7333,7 +7497,7 @@ async fn open_channel_response(
     let ChannelSource {
         spec,
         provider_stream_id,
-        measured_bits_per_second,
+        mut measured_bits_per_second,
     } = match channel_source_spec(state, channel_id).await {
         Ok(source) => source,
         Err(response) => return *response,
@@ -7364,10 +7528,19 @@ async fn open_channel_response(
                 let stream = tracker.tap_slated(stream);
                 return mpeg_ts_body_response(Body::from_stream(tracker.body(stream)));
             }
-            SlatedOpen::Direct(viewer) => Box::pin(futures_util::StreamExt::map(
-                tracker.tap_viewer(viewer.into_byte_stream()),
-                |chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())),
-            )),
+            SlatedOpen::Direct(viewer) => {
+                if measured_bits_per_second.is_none() {
+                    measured_bits_per_second = Some(
+                        live_bits_per_second(&viewer.rate_reader(), LIVE_RATE_WAIT)
+                            .await
+                            .unwrap_or(LIVE_RATE_FALLBACK_BITS_PER_SECOND),
+                    );
+                }
+                Box::pin(futures_util::StreamExt::map(
+                    tracker.tap_viewer(viewer.into_byte_stream()),
+                    |chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())),
+                ))
+            }
             SlatedOpen::Slated(stream) => Box::pin(tracker.tap_slated(stream)),
             SlatedOpen::Failed(error) => {
                 tracker.fail(&error.to_string());
@@ -12753,6 +12926,130 @@ mod tests {
         }
     }
 
+    /// Adds one enabled channel with an in-memory stream source.
+    async fn add_preview_channel(app_state: &AppState, upstream_url: String) -> Uuid {
+        let channel_id = Uuid::now_v7();
+        app_state
+            .catalog
+            .write()
+            .await
+            .channels
+            .push(ChannelRecord {
+                id: channel_id,
+                number: "1".into(),
+                name: "Preview".into(),
+                group: None,
+                logo_url: None,
+                enabled: true,
+            });
+        app_state
+            .set_stream_source(ChannelStreamSource {
+                channel_id,
+                provider_pool_id: "provider".into(),
+                source_id: "preview".into(),
+                generation: 1,
+                upstream_url: upstream_url.into(),
+                max_connections: 1,
+                estimated_bitrate_bits_per_second: 3_700_000,
+            })
+            .await;
+        channel_id
+    }
+
+    fn preview_stream_request(channel_id: Uuid) -> Request<Body> {
+        Request::get(format!("/api/v1/channels/{channel_id}/stream"))
+            .header(header::AUTHORIZATION, "Bearer admin-secret")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn preview_stream_errors_are_http_errors_without_slates() {
+        // The upstream answers every request with HTTP 404. The result does
+        // not depend on the input adapter:
+        // - A native HTTP adapter fails in `try_open`.
+        // - An `FFmpeg` adapter starts, fails, and closes before media.
+        // - An `FFmpeg` adapter on a host without `FFmpeg` cannot start.
+        let (upstream, _requests) = spawn_counting_espn_mock().await;
+        let app_state = state();
+        let channel_id = add_preview_channel(
+            &app_state,
+            format!("{upstream}/live.ts?password=super-secret"),
+        )
+        .await;
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            router(app_state).oneshot(preview_stream_request(channel_id)),
+        )
+        .await
+        .expect("the preview fails before the no-media limit")
+        .unwrap();
+        // The preview does not send a slate or an empty 200 response. A
+        // provider error is an HTTP error that the browser preview can show.
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = response_text(response).await;
+        assert!(
+            [
+                "upstream-start-failed",
+                "upstream-adapter-failed",
+                "upstream-failed-before-media",
+            ]
+            .iter()
+            .any(|code| body.contains(code)),
+            "{body}"
+        );
+        assert!(!body.contains("super-secret"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn preview_start_failures_separate_closed_and_silent_upstreams() {
+        let closed = preview_start_failed_response(true);
+        assert_eq!(closed.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            response_text(closed)
+                .await
+                .contains("upstream-failed-before-media")
+        );
+
+        let silent = preview_start_failed_response(false);
+        assert_eq!(silent.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(response_text(silent).await.contains("upstream-no-media"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_stream_sends_live_media_after_it_is_ready() {
+        let upstream = spawn_live_ts_upstream().await;
+        let app_state = state();
+        let channel_id = add_preview_channel(&app_state, upstream).await;
+
+        let response = router(app_state)
+            .oneshot(preview_stream_request(channel_id))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
+        // The live stream does not end. Read one MPEG-TS packet.
+        let mut body = response.into_body().into_data_stream();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while received.len() < 188 {
+                let chunk = futures_util::StreamExt::next(&mut body)
+                    .await
+                    .expect("the preview sends data")
+                    .expect("the body reads");
+                received.extend_from_slice(&chunk);
+            }
+        })
+        .await
+        .expect("the preview sends live media in time");
+        assert_eq!(
+            received[0], 0x47,
+            "the body starts with an MPEG-TS sync byte"
+        );
+    }
+
     #[test]
     fn output_container_parses_channel_paths_and_settings() {
         let id = Uuid::from_u128(7);
@@ -14992,6 +15289,7 @@ mod tests {
             provider_name: "Channel".to_owned(),
             output_name: "Channel".to_owned(),
             name_override: None,
+            providers: vec!["Provider".to_owned()],
             name: "Channel".to_owned(),
             group: "Group".to_owned(),
             tvg_id: "tvg".to_owned(),
@@ -16402,5 +16700,31 @@ mod time_wire_format_tests {
                 .chain(&stops)
                 .all(|value| value.len() == 20 && value.ends_with(" +0000"))
         );
+    }
+}
+
+#[cfg(test)]
+mod live_rate_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn live_rate_gives_up_after_the_wait() {
+        let ring = iptv_media::MpegTsRing::new(iptv_media::MpegTsRingConfig::new(16, 0).unwrap());
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            live_bits_per_second(&ring.rate_reader(), LIVE_RATE_WAIT).await,
+            None
+        );
+        assert!(started.elapsed() >= LIVE_RATE_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_rate_of_a_closed_ring_returns_at_once() {
+        let ring = iptv_media::MpegTsRing::new(iptv_media::MpegTsRingConfig::new(16, 0).unwrap());
+        let reader = ring.rate_reader();
+        drop(ring);
+        let started = tokio::time::Instant::now();
+        assert_eq!(live_bits_per_second(&reader, LIVE_RATE_WAIT).await, None);
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 }

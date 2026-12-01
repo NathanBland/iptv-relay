@@ -337,6 +337,13 @@
             "description": "Name that the provider sends.",
             "type": "string"
           },
+          "providers": {
+            "description": "Names of the providers that supply the channel streams.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "state": {
             "type": "string"
           },
@@ -354,6 +361,7 @@
           "name",
           "providerName",
           "outputName",
+          "providers",
           "group",
           "tvgId",
           "streams",
@@ -1946,6 +1954,13 @@
               "null"
             ]
           },
+          "providerId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "search": {
             "type": [
               "string",
@@ -2838,6 +2853,14 @@
         "properties": {
           "enabled": {
             "type": "boolean"
+          },
+          "providerId": {
+            "description": "Limit a group change to channels with a stream from this provider account.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3816,7 +3839,7 @@
       "name": "MIT"
     },
     "title": "iptv-api",
-    "version": "0.4.7"
+    "version": "0.4.21"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -4629,6 +4652,16 @@
             }
           },
           {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
             "description": "Page size, 1-500, default 100",
             "in": "query",
             "name": "limit",
@@ -5084,7 +5117,7 @@
             "content": {
               "video/mp2t": {}
             },
-            "description": "MPEG-TS byte stream"
+            "description": "MPEG-TS byte stream of the live provider media, without slates"
           },
           "401": {
             "content": {
@@ -5106,7 +5139,27 @@
             },
             "description": ""
           },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          },
+          "504": {
             "content": {
               "application/json": {
                 "schema": {
@@ -5593,6 +5646,16 @@
             }
           },
           {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
             "description": "Page size, 1-500, default 100",
             "in": "query",
             "name": "limit",
@@ -5818,6 +5881,16 @@
             "name": "search",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
               "type": "string"
             }
           },
@@ -6279,6 +6352,18 @@
     "/api/v1/groups": {
       "get": {
         "operationId": "list_groups",
+        "parameters": [
+          {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -6977,6 +7062,16 @@
             "description": "Restrict to one canonical channel",
             "in": "query",
             "name": "channelId",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep only channels with a stream from this provider account",
+            "in": "query",
+            "name": "providerId",
             "required": false,
             "schema": {
               "format": "uuid",
@@ -9086,7 +9181,7 @@
                 }
               }
             },
-            "description": "A refresh job is already queued or running"
+            "description": "A refresh job is already queued or running, or the source is disabled"
           },
           "503": {
             "content": {
