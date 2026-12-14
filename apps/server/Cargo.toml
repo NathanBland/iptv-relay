@@ -1,0 +1,45 @@
+[package]
+name = "iptv-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Builds the deterministic pinned-runner scale gate binary. Enables the
+# `scale` fixture generators in `iptv-parsers`.
+scale-gate = ["iptv-parsers/scale"]
+
+[dependencies]
+anyhow.workspace = true
+async-stream.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+iptv-api = { path = "../../crates/api", version = "0.4.25" }
+iptv-domain = { path = "../../crates/domain", version = "0.4.25" }
+jiff.workspace = true
+iptv-ingest = { path = "../../crates/ingest", version = "0.4.25" }
+iptv-media = { path = "../../crates/media", version = "0.4.25" }
+iptv-parsers = { path = "../../crates/parsers", version = "0.4.25" }
+iptv-persistence = { path = "../../crates/persistence", version = "0.4.25" }
+iptv-sports = { path = "../../crates/sports", version = "0.4.25" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[[bin]]
+name = "scale-gate"
+path = "src/bin/scale-gate.rs"
+required-features = ["scale-gate"]
+
+[lints]
+workspace = true

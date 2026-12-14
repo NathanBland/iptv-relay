@@ -1,0 +1,29 @@
+[package]
+name = "iptv-parsers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Deterministic scale-test fixtures and budget gates for the pinned-runner
+# scale gate. Adds no new dependencies. Disabled in production builds.
+scale = []
+
+[dependencies]
+base64.workspace = true
+iptv-domain = { path = "../domain", version = "0.4.25" }
+jiff.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

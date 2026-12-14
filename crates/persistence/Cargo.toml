@@ -1,0 +1,27 @@
+[package]
+name = "iptv-persistence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+iptv-domain = { path = "../domain", version = "0.4.25", features = ["sqlx"] }
+jiff.workspace = true
+iptv-parsers = { path = "../parsers", version = "0.4.25" }
+iptv-sports = { path = "../sports", version = "0.4.25" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

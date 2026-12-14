@@ -1,0 +1,26 @@
+/target/
+/.abacusai/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+/apps/web/.output/
+/apps/web/.tanstack/
+/apps/web/node_modules/
+/apps/web/coverage/
+/apps/web/playwright-report/
+/apps/web/test-results/
+/docs/site/
+/docs/.venv/
+# Ignore local environment files. Keep safe templates tracked.
+**/.env*
+!**/.env.example
+!**/.env.test
+!**/.env.appliance.example
+
+/data/
+*.profraw
+lcov.info
+/.pnpm-store/
+node_modules/
+__pycache__/
+*.py[cod]
