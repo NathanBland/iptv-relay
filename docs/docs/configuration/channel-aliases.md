@@ -67,6 +67,19 @@ curl -X DELETE http://localhost:8080/api/v1/channel-aliases/{alias_id} \
   -H "Authorization: Bearer $IPTV_ADMIN_BOOTSTRAP_TOKEN"
 ```
 
+## Alias match
+
+The relay compares an alias and a channel name with a match key. The key ignores these parts of a name:
+
+- A country prefix, for example `USA:`.
+- Text in brackets, for example `[720p]`.
+- Quality words, for example `HD` and `FHD`.
+- Case and punctuation.
+
+The key keeps a plus sign as the word `plus`. Thus, `ESPN+` does not match an alias for `ESPN`.
+
+The key removes a space between a letter and a digit. Thus, `ESPN 1` matches the alias `ESPN1`.
+
 ## Name precedence
 
 The relay chooses the output name of a channel in this order:

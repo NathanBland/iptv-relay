@@ -8091,6 +8091,51 @@ async fn list_enabled_channels_output_name_uses_alias_precedence() {
 }
 
 #[tokio::test]
+async fn alias_key_keeps_plus_and_joins_a_name_to_its_number() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let catalog = CatalogRepository::new(database.pool().clone());
+    // The seeded aliases map ESPN1 to ESPN and ESPN 2 to ESPN2.
+    let names = [
+        ("81", "USA: ESPN 1 [720p]", "ESPN"),
+        ("82", "USA: ESPN 2 [720p]", "ESPN2"),
+        (
+            "83",
+            "USA: ESPN+ [480p] [Hockey East Final]",
+            "USA: ESPN+ [480p] [Hockey East Final]",
+        ),
+        ("84", "USA: ESPN [720p]", "ESPN"),
+    ];
+    let mut expected = std::collections::BTreeMap::new();
+    for (number, name, output) in names {
+        let id = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO channels (id, channel_number, name) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(number)
+            .bind(name)
+            .execute(database.pool())
+            .await
+            .unwrap();
+        expected.insert(id, output.to_owned());
+    }
+    let actual: std::collections::BTreeMap<_, _> = catalog
+        .list_enabled_channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| expected.contains_key(&row.id))
+        .map(|row| (row.id, row.output_name))
+        .collect();
+    assert_eq!(actual, expected);
+    drop(catalog);
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
 async fn event_scan_settings_follow_operator_overrides() {
     let Some(database_url) = database_url() else {
         eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
