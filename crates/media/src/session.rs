@@ -814,19 +814,12 @@ async fn start_native_http_ts_session(
     lease_id: u64,
     diagnostics: Arc<SessionDiagnostics>,
 ) -> Result<HttpTsSession, SessionStartError> {
-    let primary = &source.endpoints[0];
-    let response = tokio::time::timeout(
-        source.startup_timeout,
-        client
-            .get(primary.url.as_ref())
-            .headers(primary.headers.clone())
-            .send(),
-    )
-    .await
-    .map_err(|_| SessionStartError::StartupTimeout)?
-    .map_err(sanitize_reqwest_error)?
-    .error_for_status()
-    .map_err(sanitize_reqwest_error)?;
+    let mut source = source;
+    let (response, opened) = open_native_startup_response(&client, &source).await?;
+    if opened != 0 {
+        let endpoint = source.endpoints.remove(opened);
+        source.endpoints.insert(0, endpoint);
+    }
 
     let ring = MpegTsRing::new(source.ring);
     let endpoints = source
@@ -877,6 +870,10 @@ async fn start_process_http_ts_session(
     let primary = &source.endpoints[0];
     let mut endpoint = crate::CredentialBrokerEndpoint::new(Arc::clone(&primary.url));
     *endpoint.headers_mut() = primary.headers.clone();
+    for index in same_pool_endpoint_indexes(&source).into_iter().skip(1) {
+        let alternate = &source.endpoints[index];
+        endpoint.add_alternate(Arc::clone(&alternate.url), alternate.headers.clone());
+    }
     let process_adapter = match adapter {
         SessionInputAdapter::Ffmpeg => ProcessAdapterKind::Ffmpeg,
         SessionInputAdapter::Vlc => ProcessAdapterKind::Vlc,
@@ -1458,6 +1455,77 @@ fn monitor_process_input(ring: MpegTsRing, diagnostics: Arc<SessionDiagnostics>)
             }
         }
     });
+}
+
+/// The endpoint indexes that use the same provider pool as the primary.
+///
+/// A startup failover can use only these endpoints, because the session holds
+/// a slot lease for the primary pool.
+fn same_pool_endpoint_indexes(source: &HttpTsSourceSpec) -> Vec<usize> {
+    let default = &source.key.provider_pool_id;
+    let primary = source.endpoints[0].effective_pool_id(default);
+    source
+        .endpoints
+        .iter()
+        .enumerate()
+        .filter(|(_, endpoint)| endpoint.effective_pool_id(default) == primary)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Open the first provider response for a native session.
+///
+/// The session tries each alternate URL of the primary pool in order. It moves
+/// to the next URL only when the provider cannot be reached, does not answer
+/// in time, or returns a server error.
+async fn open_native_startup_response(
+    client: &Client,
+    source: &HttpTsSourceSpec,
+) -> Result<(Response, usize), SessionStartError> {
+    let indexes = same_pool_endpoint_indexes(source);
+    let mut last_error = SessionStartError::StartupTimeout;
+    for (attempt, &index) in indexes.iter().enumerate() {
+        let endpoint = &source.endpoints[index];
+        let result = tokio::time::timeout(
+            source.startup_timeout,
+            client
+                .get(endpoint.url.as_ref())
+                .headers(endpoint.headers.clone())
+                .send(),
+        )
+        .await;
+        let error = match result {
+            Err(_) => SessionStartError::StartupTimeout,
+            Ok(Err(error)) => sanitize_reqwest_error(error),
+            Ok(Ok(response)) => match response.error_for_status() {
+                Ok(response) => {
+                    if attempt != 0 {
+                        info!(
+                            url_index = index,
+                            "media session opened the provider stream on an alternate URL"
+                        );
+                    }
+                    return Ok((response, index));
+                }
+                Err(error) => {
+                    let server_error = error.status().is_some_and(|s| s.is_server_error());
+                    let error = sanitize_reqwest_error(error);
+                    if !server_error {
+                        return Err(error);
+                    }
+                    error
+                }
+            },
+        };
+        if attempt + 1 < indexes.len() {
+            info!(
+                failed_url_index = index,
+                "media session will try an alternate provider URL"
+            );
+        }
+        last_error = error;
+    }
+    Err(last_error)
 }
 
 fn sanitize_reqwest_error(error: reqwest::Error) -> SessionStartError {
@@ -4095,6 +4163,95 @@ mod tests {
 
         drop(viewers);
         server.abort();
+    }
+
+    async fn startup_status_upstream(
+        status: reqwest::StatusCode,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/live",
+            get(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (status, "media")
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}/live")
+    }
+
+    #[tokio::test]
+    async fn native_startup_opens_a_same_pool_alternate_when_the_primary_refuses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let other_pool_hits = Arc::new(AtomicUsize::new(0));
+        let other_pool =
+            startup_status_upstream(reqwest::StatusCode::OK, Arc::clone(&other_pool_hits)).await;
+        let alternate = startup_status_upstream(reqwest::StatusCode::OK, Arc::clone(&hits)).await;
+        let mut source = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "startup-alternate", 1),
+            "http://127.0.0.1:1/live",
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        source.add_alternate(HttpTsEndpoint::for_provider("pool-b", other_pool));
+        source.add_alternate(HttpTsEndpoint::new(alternate));
+
+        let (response, index) = open_native_startup_response(&Client::new(), &source)
+            .await
+            .unwrap();
+        assert_eq!(index, 2);
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(other_pool_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn native_startup_does_not_use_another_pool_or_retry_a_client_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let other_pool_hits = Arc::new(AtomicUsize::new(0));
+        let other_pool =
+            startup_status_upstream(reqwest::StatusCode::OK, Arc::clone(&other_pool_hits)).await;
+        let mut refused = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "startup-other-pool", 1),
+            "http://127.0.0.1:1/live",
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        refused.add_alternate(HttpTsEndpoint::for_provider("pool-b", other_pool));
+        assert!(
+            open_native_startup_response(&Client::new(), &refused)
+                .await
+                .is_err()
+        );
+        assert_eq!(other_pool_hits.load(Ordering::SeqCst), 0);
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let alternate_hits = Arc::new(AtomicUsize::new(0));
+        let primary =
+            startup_status_upstream(reqwest::StatusCode::FORBIDDEN, Arc::clone(&primary_hits))
+                .await;
+        let alternate =
+            startup_status_upstream(reqwest::StatusCode::OK, Arc::clone(&alternate_hits)).await;
+        let mut forbidden = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "startup-forbidden", 1),
+            primary,
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        forbidden.add_alternate(HttpTsEndpoint::new(alternate));
+        assert!(
+            open_native_startup_response(&Client::new(), &forbidden)
+                .await
+                .is_err()
+        );
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(alternate_hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

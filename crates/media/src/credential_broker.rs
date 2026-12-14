@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -37,8 +40,20 @@ const DEFAULT_HLS_MAX_URI_BYTES: usize = 8 * 1024;
 const DEFAULT_HLS_MAX_TOKENS: usize = 4_096;
 
 /// One provider endpoint for a process session.
+///
+/// The endpoint can hold alternate URLs for the same provider stream. The
+/// stream broker tries an alternate when the provider cannot be reached or
+/// returns a server error.
 #[derive(Clone, Eq, PartialEq)]
 pub struct CredentialBrokerEndpoint {
+    url: Arc<str>,
+    headers: HeaderMap,
+    alternates: Vec<CredentialBrokerAlternate>,
+}
+
+/// One alternate URL for the same provider stream.
+#[derive(Clone, Eq, PartialEq)]
+struct CredentialBrokerAlternate {
     url: Arc<str>,
     headers: HeaderMap,
 }
@@ -56,6 +71,7 @@ impl fmt::Debug for CredentialBrokerEndpoint {
                     .map(axum::http::HeaderName::as_str)
                     .collect::<Vec<_>>(),
             )
+            .field("alternate_count", &self.alternates.len())
             .finish()
     }
 }
@@ -65,12 +81,37 @@ impl CredentialBrokerEndpoint {
         Self {
             url: url.into(),
             headers: HeaderMap::new(),
+            alternates: Vec::new(),
         }
     }
 
     /// Header values can contain credentials. Debug output does not include the values.
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
         &mut self.headers
+    }
+
+    /// Add an alternate URL for the same provider stream.
+    ///
+    /// Header values can contain credentials. Debug output does not include
+    /// the URL or the values.
+    pub fn add_alternate(&mut self, url: impl Into<Arc<str>>, headers: HeaderMap) {
+        self.alternates.push(CredentialBrokerAlternate {
+            url: url.into(),
+            headers,
+        });
+    }
+
+    /// The number of URLs that the stream broker can try.
+    #[must_use]
+    pub fn url_count(&self) -> usize {
+        1 + self.alternates.len()
+    }
+
+    fn candidate(&self, index: usize) -> (&str, &HeaderMap) {
+        match index.checked_sub(1).and_then(|i| self.alternates.get(i)) {
+            Some(alternate) => (alternate.url.as_ref(), &alternate.headers),
+            None => (self.url.as_ref(), &self.headers),
+        }
     }
 }
 
@@ -222,6 +263,7 @@ impl CredentialBroker {
             endpoint,
             token_hash,
             request_lock: Arc::new(Mutex::new(())),
+            preferred: Arc::new(AtomicUsize::new(0)),
         };
         let app = Router::new()
             .route("/session/{token}", get(proxy_session))
@@ -342,6 +384,8 @@ struct BrokerState {
     endpoint: CredentialBrokerEndpoint,
     token_hash: [u8; 32],
     request_lock: Arc<Mutex<()>>,
+    /// The URL index that most recently opened the stream.
+    preferred: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -681,26 +725,9 @@ async fn proxy_session(State(state): State<BrokerState>, Path(token): Path<Strin
     }
     let request_guard = Arc::clone(&state.request_lock).lock_owned().await;
 
-    let upstream = match state
-        .client
-        .get(state.endpoint.url.as_ref())
-        .headers(state.endpoint.headers.clone())
-        .send()
-        .await
-    {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            log_upstream_request_error("stream", error);
-            return empty_response(StatusCode::BAD_GATEWAY);
-        }
-    };
-    let summary = UpstreamResponseSummary::new(state.endpoint.url.as_ref(), &upstream);
-    if !upstream.status().is_success() {
-        let body = upstream_error_excerpt(upstream).await;
-        summary.log_rejected("stream", &body);
+    let Some(upstream) = open_stream_upstream(&state).await else {
         return empty_response(StatusCode::BAD_GATEWAY);
-    }
-    summary.log_accepted("stream");
+    };
 
     let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
     let mut tally = UpstreamBodyTally::default();
@@ -725,6 +752,61 @@ async fn proxy_session(State(state): State<BrokerState>, Path(token): Path<Strin
         headers.insert(header::CONTENT_TYPE, content_type);
     }
     response
+}
+
+/// Open the provider stream, and try each alternate URL in turn.
+///
+/// The broker starts with the URL that most recently worked. It moves to the
+/// next URL only when the provider cannot be reached or returns a server
+/// error. A client error, such as a rejected credential, stops the attempt,
+/// because the alternate URLs use the same account.
+async fn open_stream_upstream(state: &BrokerState) -> Option<reqwest::Response> {
+    let count = state.endpoint.url_count();
+    let start = state.preferred.load(Ordering::Relaxed) % count;
+    for offset in 0..count {
+        let index = (start + offset) % count;
+        let (url, headers) = state.endpoint.candidate(index);
+        let upstream = match state.client.get(url).headers(headers.clone()).send().await {
+            Ok(upstream) => upstream,
+            Err(error) => {
+                log_upstream_request_error("stream", error);
+                log_next_alternate(offset, count, index);
+                continue;
+            }
+        };
+        let summary = UpstreamResponseSummary::new(url, &upstream);
+        let status = upstream.status();
+        if !status.is_success() {
+            let body = upstream_error_excerpt(upstream).await;
+            summary.log_rejected("stream", &body);
+            if status.is_server_error() {
+                log_next_alternate(offset, count, index);
+                continue;
+            }
+            return None;
+        }
+        summary.log_accepted("stream");
+        if index != start {
+            tracing::info!(
+                url_index = index,
+                url_count = count,
+                "media broker opened the provider stream on an alternate URL"
+            );
+        }
+        state.preferred.store(index, Ordering::Relaxed);
+        return Some(upstream);
+    }
+    None
+}
+
+fn log_next_alternate(offset: usize, count: usize, index: usize) {
+    if offset + 1 < count {
+        tracing::info!(
+            failed_url_index = index,
+            url_count = count,
+            "media broker will try an alternate provider URL"
+        );
+    }
 }
 
 /// The largest provider error body that the broker reads for a log excerpt.
@@ -1046,6 +1128,111 @@ mod tests {
 
         broker.shutdown().await.unwrap();
         upstream_task.abort();
+    }
+
+    async fn status_upstream(status: StatusCode, hits: Arc<AtomicUsize>) -> String {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/live",
+            get(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (status, "media-bytes")
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}/live")
+    }
+
+    #[tokio::test]
+    async fn stream_broker_uses_an_alternate_url_when_the_primary_refuses() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let alternate = status_upstream(StatusCode::OK, Arc::clone(&hits)).await;
+        let mut endpoint = CredentialBrokerEndpoint::new("http://127.0.0.1:1/live");
+        endpoint.add_alternate(alternate, HeaderMap::new());
+        assert_eq!(endpoint.url_count(), 2);
+        let broker = CredentialBroker::start(Client::new(), endpoint)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let response = Client::new()
+                .get(broker.input_source.broker_url().as_str())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), "media-bytes");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_broker_tries_an_alternate_after_a_server_error() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let alternate_hits = Arc::new(AtomicUsize::new(0));
+        let primary =
+            status_upstream(StatusCode::SERVICE_UNAVAILABLE, Arc::clone(&primary_hits)).await;
+        let alternate = status_upstream(StatusCode::OK, Arc::clone(&alternate_hits)).await;
+        let mut endpoint = CredentialBrokerEndpoint::new(primary);
+        endpoint.add_alternate(alternate, HeaderMap::new());
+        let broker = CredentialBroker::start(Client::new(), endpoint)
+            .await
+            .unwrap();
+        let response = Client::new()
+            .get(broker.input_source.broker_url().as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(alternate_hits.load(Ordering::SeqCst), 1);
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_broker_does_not_try_an_alternate_after_a_client_error() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let alternate_hits = Arc::new(AtomicUsize::new(0));
+        let primary = status_upstream(StatusCode::FORBIDDEN, Arc::clone(&primary_hits)).await;
+        let alternate = status_upstream(StatusCode::OK, Arc::clone(&alternate_hits)).await;
+        let mut endpoint = CredentialBrokerEndpoint::new(primary);
+        endpoint.add_alternate(alternate, HeaderMap::new());
+        let broker = CredentialBroker::start(Client::new(), endpoint)
+            .await
+            .unwrap();
+        let response = Client::new()
+            .get(broker.input_source.broker_url().as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(alternate_hits.load(Ordering::SeqCst), 0);
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_broker_returns_a_gateway_error_when_every_url_refuses() {
+        let mut endpoint = CredentialBrokerEndpoint::new("http://127.0.0.1:1/live");
+        endpoint.add_alternate("http://127.0.0.1:1/other", HeaderMap::new());
+        let broker = CredentialBroker::start(Client::new(), endpoint)
+            .await
+            .unwrap();
+        let response = Client::new()
+            .get(broker.input_source.broker_url().as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        broker.shutdown().await.unwrap();
     }
 
     #[tokio::test]
