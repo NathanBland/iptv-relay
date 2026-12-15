@@ -811,6 +811,9 @@ pub struct SourceUpdate {
     pub timezone: Option<String>,
     pub enabled: Option<bool>,
     pub alternative_base_urls: Option<Vec<String>>,
+    /// Playback priority of a provider account, 0 to 1000. A lower value
+    /// plays first.
+    pub playback_priority: Option<i32>,
 }
 
 impl fmt::Debug for NewSource {
@@ -843,6 +846,7 @@ pub struct SourceSummary {
     pub cb_consecutive_failures: i32,
     pub cb_opened_at: Option<Timestamp>,
     pub alternative_base_urls: Vec<String>,
+    pub playback_priority: i32,
 }
 
 #[derive(Clone, PartialEq)]
@@ -894,6 +898,7 @@ struct SourceSummaryRow {
     cb_consecutive_failures: i32,
     cb_opened_at: Option<Timestamp>,
     alternative_base_urls: serde_json::Value,
+    playback_priority: i32,
 }
 
 #[derive(Debug, FromRow)]
@@ -974,13 +979,15 @@ impl SourceRepository {
                 SELECT id, name, source_type AS kind, base_url_template AS endpoint,
                        revision, updated_at, refresh_interval_seconds, last_refreshed_at,
                        max_connections, source_timezone AS timezone, enabled,
-                       cb_consecutive_failures, cb_opened_at, alternative_base_urls
+                       cb_consecutive_failures, cb_opened_at, alternative_base_urls,
+                       playback_priority
                 FROM provider_accounts
                 UNION ALL
                 SELECT id, name, 'xmltv' AS kind, url_template AS endpoint,
                        revision, updated_at, refresh_interval_seconds, last_refreshed_at,
                        1 AS max_connections, timezone, enabled,
-                       cb_consecutive_failures, cb_opened_at, '[]'::jsonb AS alternative_base_urls
+                       cb_consecutive_failures, cb_opened_at, '[]'::jsonb AS alternative_base_urls,
+                       100 AS playback_priority
                 FROM epg_sources
             )
             SELECT sources.id, sources.name, sources.kind, sources.endpoint,
@@ -995,7 +1002,8 @@ impl SourceRepository {
                    sources.enabled,
                    sources.cb_consecutive_failures,
                    sources.cb_opened_at,
-                   sources.alternative_base_urls
+                   sources.alternative_base_urls,
+                   sources.playback_priority
             FROM source_rows AS sources
             LEFT JOIN LATERAL (
                 SELECT activated_at, record_count
@@ -1172,6 +1180,7 @@ impl SourceRepository {
                 cb_consecutive_failures: 0,
                 cb_opened_at: None,
                 alternative_base_urls: Vec::new(),
+                playback_priority: 100,
             },
             refresh_job,
         })
@@ -1647,12 +1656,20 @@ impl SourceRepository {
         if let Some(urls) = &update.alternative_base_urls {
             validate_alternative_base_urls(urls)?;
         }
+        if let Some(priority) = update.playback_priority
+            && !(0..=1000).contains(&priority)
+        {
+            return Err(PersistenceError::InvalidSource(
+                "playback priority must be from 0 to 1000".to_owned(),
+            ));
+        }
         let provider_result = sqlx::query(
             "UPDATE provider_accounts
              SET max_connections = COALESCE($2, max_connections),
                  source_timezone = COALESCE($3, source_timezone),
                  enabled = COALESCE($4, enabled),
                  alternative_base_urls = COALESCE($5, alternative_base_urls),
+                 playback_priority = COALESCE($6, playback_priority),
                  updated_at = now()
              WHERE id = $1",
         )
@@ -1666,6 +1683,7 @@ impl SourceRepository {
                 .as_ref()
                 .map(|v| serde_json::json!(v)),
         )
+        .bind(update.playback_priority)
         .execute(&self.pool)
         .await?;
         if provider_result.rows_affected() > 0 {
@@ -1991,6 +2009,7 @@ fn source_summary_from_row(row: SourceSummaryRow) -> Result<SourceSummary, Persi
         alternative_base_urls: serde_json::from_value(row.alternative_base_urls).map_err(|_| {
             PersistenceError::InvalidSource("stored alternative servers are invalid".to_owned())
         })?,
+        playback_priority: row.playback_priority,
     })
 }
 
@@ -3989,6 +4008,7 @@ mod tests {
         ] {
             let summary = source_summary_from_row(SourceSummaryRow {
                 alternative_base_urls: serde_json::json!([]),
+                playback_priority: 100,
                 id: Uuid::nil(),
                 name: "Source".to_owned(),
                 kind: "m3u".to_owned(),
@@ -4014,6 +4034,7 @@ mod tests {
 
         let circuit_open_summary = source_summary_from_row(SourceSummaryRow {
             alternative_base_urls: serde_json::json!([]),
+            playback_priority: 100,
             id: Uuid::nil(),
             name: "Source".to_owned(),
             kind: "m3u".to_owned(),

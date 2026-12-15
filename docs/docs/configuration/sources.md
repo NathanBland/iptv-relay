@@ -161,6 +161,26 @@ curl -X PATCH http://localhost:8080/api/v1/sources/{source_id} \
 
 The endpoint rejects `maxConnections` values less than 1.
 
+### Playback priority
+
+Each provider account has a `playbackPriority` value from 0 to 1000. The default value is 100. A lower value plays first.
+
+The playback plan of a channel can hold streams from more than one provider account. This occurs when the channel has linked channels. The relay orders the streams in this sequence:
+
+1. Streams that are not dead come before dead streams.
+2. A lower provider playback priority comes first.
+3. The streams of the channel come before the streams of linked channels.
+4. Health, quality rank, and stream priority set the remaining order.
+
+To prefer `Provider B` for all linked channels, send this request:
+
+```bash
+curl -X PATCH http://localhost:8080/api/v1/sources/{source_id} \
+  -H "Authorization: Bearer $IPTV_ADMIN_BOOTSTRAP_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"playbackPriority": 10}'
+```
+
 The worker stores normalized programme instants in UTC.
 The worker retains the original XMLTV start and stop values for source review.
 
