@@ -2441,6 +2441,12 @@ pub struct ChannelPlaybackCandidateRow {
     /// Largest provider burst measured from live sessions, in milliseconds.
     pub measured_burst_ms: Option<i32>,
     pub alternative_base_urls: serde_json::Value,
+    /// The channel that owns this stream. It differs from `channel_id` when
+    /// the stream comes from a linked channel.
+    pub stream_channel_id: Uuid,
+    /// Zero for a stream of the channel itself. A linked channel has the
+    /// value `1 + position` of its link.
+    pub link_order: i64,
 }
 
 impl fmt::Debug for ChannelPlaybackCandidateRow {
@@ -2466,8 +2472,46 @@ impl fmt::Debug for ChannelPlaybackCandidateRow {
             .field("bitrate_kbps", &self.bitrate_kbps)
             .field("measured_peak_kbps", &self.measured_peak_kbps)
             .field("measured_burst_ms", &self.measured_burst_ms)
+            .field("stream_channel_id", &self.stream_channel_id)
+            .field("link_order", &self.link_order)
             .finish()
     }
+}
+
+/// One cross-provider link from a channel to a channel with the same programming.
+#[derive(Clone, Debug, PartialEq, FromRow, Serialize)]
+pub struct ChannelLinkRow {
+    pub channel_id: Uuid,
+    pub linked_channel_id: Uuid,
+    pub linked_channel_name: String,
+    pub linked_channel_enabled: bool,
+    pub linked_provider_account_id: Option<Uuid>,
+    pub method: String,
+    pub confidence: f32,
+    pub review_status: String,
+    pub position: i32,
+}
+
+/// An operator decision for one channel link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelLinkDecision {
+    /// Use the linked channel as a fallback. Automatic linking keeps the link.
+    Link,
+    /// Do not use the linked channel. Automatic linking does not restore it.
+    Unlink,
+}
+
+/// Keeps the first row of each provider stream and keeps the row order.
+///
+/// A stream can belong to the channel and to a linked channel. The first row
+/// has the better position.
+fn unique_playback_candidates(
+    rows: Vec<ChannelPlaybackCandidateRow>,
+) -> Vec<ChannelPlaybackCandidateRow> {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.into_iter()
+        .filter(|row| seen.insert(row.provider_stream_id))
+        .collect()
 }
 
 /// The complete ordered playback policy for one canonical channel.
@@ -2483,8 +2527,12 @@ pub struct ChannelPlaybackPlan {
 impl CatalogRepository {
     /// Returns all active playback candidates with their effective pool caps.
     ///
-    /// A connection pool overrides an account cap. Candidate order prefers a
-    /// healthy stream, then the stored quality rank, then the manual priority.
+    /// A connection pool overrides an account cap. The plan holds the streams
+    /// of the channel and then the streams of each applied or manual linked
+    /// channel. A linked channel can be disabled. Candidate order puts dead
+    /// streams last. Then it prefers the channel's own streams, then the link
+    /// position, then a healthy stream, then the stored quality rank, then the
+    /// manual priority. A stream appears only one time.
     ///
     /// # Errors
     ///
@@ -2494,8 +2542,16 @@ impl CatalogRepository {
         &self,
         channel_id: Uuid,
     ) -> Result<Option<ChannelPlaybackPlan>, PersistenceError> {
-        let candidates = sqlx::query_as::<_, ChannelPlaybackCandidateRow>(
+        let rows = sqlx::query_as::<_, ChannelPlaybackCandidateRow>(
             r"
+            WITH members AS (
+                SELECT $1::uuid AS member_id, 0::bigint AS link_order
+                UNION ALL
+                SELECT cl.linked_channel_id, 1::bigint + cl.position
+                FROM channel_links cl
+                WHERE cl.channel_id = $1
+                  AND cl.review_status IN ('applied', 'manual')
+            )
             SELECT
                 c.id AS channel_id,
                 c.name AS channel_name,
@@ -2514,10 +2570,13 @@ impl CatalogRepository {
                 ps.health_status,
                 COALESCE(sm.average_bitrate_kbps, ps.bitrate_kbps) AS bitrate_kbps,
                 sm.peak_bitrate_kbps AS measured_peak_kbps,
-                sm.burst_ms AS measured_burst_ms
-                ,pa.alternative_base_urls
+                sm.burst_ms AS measured_burst_ms,
+                pa.alternative_base_urls,
+                cs.channel_id AS stream_channel_id,
+                members.link_order
             FROM channels c
-            JOIN channel_streams cs ON cs.channel_id = c.id
+            CROSS JOIN members
+            JOIN channel_streams cs ON cs.channel_id = members.member_id
             JOIN provider_streams ps ON ps.id = cs.provider_stream_id
             JOIN provider_accounts pa ON pa.id = ps.provider_account_id
             LEFT JOIN connection_pools cp ON cp.id = pa.connection_pool_id
@@ -2531,6 +2590,8 @@ impl CatalogRepository {
               AND ps.supported
               AND ss.status = 'active'
             ORDER BY
+                ps.health_status = 'dead',
+                members.link_order,
                 CASE ps.health_status
                     WHEN 'alive' THEN 0
                     WHEN 'unknown' THEN 1
@@ -2547,6 +2608,7 @@ impl CatalogRepository {
         .fetch_all(&self.pool)
         .await?;
 
+        let candidates = unique_playback_candidates(rows);
         let Some(first) = candidates.first() else {
             return Ok(None);
         };
@@ -2556,6 +2618,89 @@ impl CatalogRepository {
             channel_revision: first.channel_revision,
             candidates,
         }))
+    }
+
+    /// Lists the links of one channel in playback order.
+    ///
+    /// The list includes links in review and operator unlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::Database`] when the query fails.
+    pub async fn list_channel_links(
+        &self,
+        channel_id: Uuid,
+    ) -> Result<Vec<ChannelLinkRow>, PersistenceError> {
+        let rows = sqlx::query_as::<_, ChannelLinkRow>(
+            r"
+            SELECT
+                cl.channel_id,
+                cl.linked_channel_id,
+                lc.name AS linked_channel_name,
+                lc.enabled AS linked_channel_enabled,
+                lc.provider_account_id AS linked_provider_account_id,
+                cl.method,
+                cl.confidence,
+                cl.review_status,
+                cl.position
+            FROM channel_links cl
+            JOIN channels lc ON lc.id = cl.linked_channel_id
+            WHERE cl.channel_id = $1
+            ORDER BY
+                cl.review_status IN ('applied', 'manual') DESC,
+                cl.position,
+                lc.name,
+                cl.linked_channel_id
+            ",
+        )
+        .bind(channel_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Records an operator decision for one channel link.
+    ///
+    /// A link decision gives the review status `manual`. An unlink decision
+    /// gives the review status `rejected`. Automatic linking does not change
+    /// either status. `position` orders the applied links of the channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::Database`] when the query fails, for
+    /// example when a channel does not exist or both IDs are the same.
+    pub async fn set_channel_link(
+        &self,
+        channel_id: Uuid,
+        linked_channel_id: Uuid,
+        decision: ChannelLinkDecision,
+        position: i32,
+    ) -> Result<(), PersistenceError> {
+        let review_status = match decision {
+            ChannelLinkDecision::Link => "manual",
+            ChannelLinkDecision::Unlink => "rejected",
+        };
+        sqlx::query(
+            r"
+            INSERT INTO channel_links
+                (channel_id, linked_channel_id, method, confidence,
+                 review_status, position)
+            VALUES ($1, $2, 'manual', 1, $3, $4)
+            ON CONFLICT (channel_id, linked_channel_id) DO UPDATE SET
+                method = 'manual',
+                confidence = 1,
+                review_status = EXCLUDED.review_status,
+                position = EXCLUDED.position,
+                updated_at = now()
+            ",
+        )
+        .bind(channel_id)
+        .bind(linked_channel_id)
+        .bind(review_status)
+        .bind(position.max(0))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Returns the highest-priority active stream URL for the given channel.
@@ -8488,12 +8633,50 @@ mod tests {
             bitrate_kbps: Some(8_000),
             measured_peak_kbps: None,
             measured_burst_ms: None,
+            stream_channel_id: channel_id,
+            link_order: 0,
         };
         let rendered = format!("{candidate:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(rendered.contains(&channel_id.to_string()));
         assert!(!rendered.contains("provider.test"));
         assert!(!rendered.contains("secret ciphertext"));
+    }
+
+    #[test]
+    fn unique_playback_candidates_keep_the_first_row_of_each_stream() {
+        let shared = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let row = |stream_id: Uuid, link_order: i64| ChannelPlaybackCandidateRow {
+            alternative_base_urls: serde_json::json!([]),
+            channel_id: Uuid::from_u128(1),
+            channel_name: "Network One".to_owned(),
+            channel_revision: 1,
+            provider_stream_id: stream_id,
+            source_snapshot_id: Uuid::from_u128(2),
+            provider_account_id: Uuid::from_u128(3),
+            provider_revision: 1,
+            provider_pool_id: Uuid::from_u128(3),
+            max_connections: 1,
+            input_adapter: "auto".to_owned(),
+            stream_url: String::new(),
+            url_secret_ciphertext: None,
+            priority: 0,
+            quality_rank: 0,
+            health_status: "alive".to_owned(),
+            bitrate_kbps: None,
+            measured_peak_kbps: None,
+            measured_burst_ms: None,
+            stream_channel_id: Uuid::from_u128(1),
+            link_order,
+        };
+        let unique =
+            unique_playback_candidates(vec![row(shared, 0), row(other, 1), row(shared, 1)]);
+        let order: Vec<_> = unique
+            .iter()
+            .map(|row| (row.provider_stream_id, row.link_order))
+            .collect();
+        assert_eq!(order, vec![(shared, 0), (other, 1)]);
     }
 
     #[test]
