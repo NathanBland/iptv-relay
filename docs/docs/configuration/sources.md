@@ -21,7 +21,7 @@ The relay plays an HLS stream through a process adapter. When the media adapter 
 
 The relay sends the player only a local URL. A local proxy downloads each playlist and segment from the upstream server. The proxy follows redirects and resolves relative playlist paths from the URL after the redirect.
 
-The relay uses an alternate URL only when its format agrees with the primary URL. An HLS primary URL uses only HLS alternates. A transport stream primary URL uses only transport stream alternates.
+The playback plan of a channel can hold HLS streams and transport streams together. When any stream of the plan is HLS, the relay uses a process adapter for the full session. The process adapter reads both formats. Thus the session can move between an HLS stream and a transport stream.
 
 The relay does not apply `#EXTVLCOPT` header directives from an M3U playlist. If a stream requires a referrer or a special User-Agent, playback can fail.
 
@@ -48,6 +48,17 @@ A client error, for example `404`, stops the URL attempts in a pool. The relay t
 If every pool is full, the relay waits for a free slot in the first pool. The wait stops at the end of the startup time.
 
 The relay spreads new sessions across the alternate URLs of the first pool. This rotation does not change the order of the pools.
+
+## Provider failover during playback
+
+A process adapter session can move to another provider stream when its input stops. Viewers stay connected, and the relay sends the new stream on the same output.
+
+1. The relay restarts the process on the same stream first.
+2. If the process stops in less than 10 seconds, the relay tries the next stream in plan order first.
+3. The relay gets a slot in the pool of the next stream before it starts the process. If the pool has no free slot, the relay goes to the next stream.
+4. When the process starts on a stream of another pool, the relay releases the slot of the old pool.
+
+A process starts before it connects to the provider. Thus a startup failure of a process adapter shows as a quick stop, and recovery moves to the next stream.
 
 ## Add a source with the API
 
