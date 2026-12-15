@@ -49,6 +49,7 @@ pub struct CredentialBrokerEndpoint {
     url: Arc<str>,
     headers: HeaderMap,
     alternates: Vec<CredentialBrokerAlternate>,
+    attempt_timeout: Duration,
 }
 
 /// One alternate URL for the same provider stream.
@@ -72,6 +73,7 @@ impl fmt::Debug for CredentialBrokerEndpoint {
                     .collect::<Vec<_>>(),
             )
             .field("alternate_count", &self.alternates.len())
+            .field("attempt_timeout", &self.attempt_timeout)
             .finish()
     }
 }
@@ -82,7 +84,15 @@ impl CredentialBrokerEndpoint {
             url: url.into(),
             headers: HeaderMap::new(),
             alternates: Vec::new(),
+            attempt_timeout: crate::session::DEFAULT_URL_ATTEMPT_TIMEOUT,
         }
+    }
+
+    /// Sets the longest wait for one URL when another URL remains.
+    ///
+    /// The last URL has no limit from this value.
+    pub fn set_attempt_timeout(&mut self, timeout: Duration) {
+        self.attempt_timeout = timeout;
     }
 
     /// Header values can contain credentials. Debug output does not include the values.
@@ -778,7 +788,24 @@ async fn open_stream_upstream(state: &BrokerState) -> Option<reqwest::Response> 
     for offset in 0..count {
         let index = (start + offset) % count;
         let (url, headers) = state.endpoint.candidate(index);
-        let upstream = match state.client.get(url).headers(headers.clone()).send().await {
+        let request = state.client.get(url).headers(headers.clone()).send();
+        let result = if offset + 1 < count {
+            if let Ok(result) = tokio::time::timeout(state.endpoint.attempt_timeout, request).await
+            {
+                result
+            } else {
+                tracing::warn!(
+                    url_index = index,
+                    url_count = count,
+                    "media broker provider stream request reached the URL attempt limit"
+                );
+                log_next_alternate(offset, count, index);
+                continue;
+            }
+        } else {
+            request.await
+        };
+        let upstream = match result {
             Ok(upstream) => upstream,
             Err(error) => {
                 log_upstream_request_error("stream", error);
@@ -1184,6 +1211,39 @@ mod tests {
         }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_broker_reaches_an_alternate_when_the_primary_never_answers() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let black_hole = format!("http://{}/live", listener.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let hits = Arc::new(AtomicUsize::new(0));
+        let alternate = status_upstream(StatusCode::OK, Arc::clone(&hits)).await;
+        let mut endpoint = CredentialBrokerEndpoint::new(black_hole);
+        endpoint.add_alternate(alternate, HeaderMap::new());
+        endpoint.set_attempt_timeout(Duration::from_millis(100));
+        let broker = CredentialBroker::start(Client::new(), endpoint)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let response = Client::new()
+            .get(broker.input_source.broker_url().as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        broker.shutdown().await.unwrap();
+        held.abort();
     }
 
     #[tokio::test]
