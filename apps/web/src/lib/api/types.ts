@@ -21,6 +21,8 @@ export interface Source {
   refreshIntervalSeconds: number
   lastRefreshedAt: string | null
   maxConnections: number
+  /** Orders the streams of linked channels. Lower values come first. */
+  playbackPriority: number
   timezone: string
   enabled: boolean
   alternativeBaseUrls: string[]
@@ -28,6 +30,7 @@ export interface Source {
 
 export interface SourceUpdateInput {
   maxConnections?: number
+  playbackPriority?: number
   timezone?: string
   enabled?: boolean
   alternativeBaseUrls?: string[]
@@ -97,6 +100,27 @@ export interface Page<T> {
 
 export type ChannelPage = Page<Channel>
 export type ProgrammePage = Page<Programme>
+
+export type ChannelLinkReviewStatus = 'applied' | 'manual' | 'review' | 'rejected'
+
+/** A channel whose streams another channel can use as fallbacks. */
+export interface ChannelLink {
+  linkedChannelId: string
+  linkedChannelName: string
+  linkedChannelEnabled: boolean
+  providerAccountId: string | null
+  providerName: string | null
+  streamHealth: string | null
+  method: string
+  confidence: number
+  reviewStatus: ChannelLinkReviewStatus
+  position: number
+}
+
+export interface ChannelLinkInput {
+  decision: 'link' | 'unlink'
+  position?: number
+}
 
 export interface ChannelQuery {
   search?: string
@@ -779,6 +803,8 @@ export interface IptvApiClient {
   getChannelPreview(channelId: string): Promise<ChannelPreview>
   setChannelEnabled(channelId: string, enabled: boolean): Promise<SaveResult>
   setChannelName(channelId: string, nameOverride: string | null): Promise<Channel>
+  getChannelLinks(channelId: string): Promise<ChannelLink[]>
+  setChannelLink(channelId: string, linkedChannelId: string, input: ChannelLinkInput): Promise<ChannelLink[]>
   setGroupEnabled(groupName: string, enabled: boolean, providerId?: string): Promise<SaveResult>
   setAllGroupsEnabled(enabled: boolean, providerId?: string): Promise<SaveResult>
   getProgrammes(query?: ProgrammeQuery): Promise<ProgrammePage>

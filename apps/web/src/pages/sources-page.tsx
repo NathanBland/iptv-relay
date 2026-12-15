@@ -798,6 +798,7 @@ function SourceEditDialog({
   const form = useForm({
     defaultValues: {
       maxConnections: source.maxConnections,
+      playbackPriority: source.playbackPriority,
       timezone: source.timezone,
       enabled: source.enabled,
       alternativeBaseUrls: source.alternativeBaseUrls.join('\n'),
@@ -805,7 +806,7 @@ function SourceEditDialog({
     validators: { onSubmit: sourceUpdateSchema },
     onSubmit: async ({ value }) => {
       const alternativeBaseUrls = value.alternativeBaseUrls.split('\n').map((url) => url.trim()).filter(Boolean)
-      await onSave({ maxConnections: value.maxConnections, timezone: value.timezone.trim() || 'UTC', enabled: value.enabled, alternativeBaseUrls })
+      await onSave({ maxConnections: value.maxConnections, playbackPriority: value.playbackPriority, timezone: value.timezone.trim() || 'UTC', enabled: value.enabled, alternativeBaseUrls })
     },
   })
 
@@ -840,6 +841,26 @@ function SourceEditDialog({
                 <FieldMessage>{field.state.meta.errors[0]}</FieldMessage>
                 <span className="mt-1 block text-[0.68rem] text-slate-500">
                   Maximum simultaneous streams from this provider.
+                </span>
+              </label>}
+            </form.Field>
+            <form.Field name="playbackPriority" validators={{ onChange: sourceUpdateSchema.shape.playbackPriority }}>
+              {(field) => <label className="block text-xs font-medium text-slate-300">
+                Playback priority
+                <Input
+                  className="mt-1"
+                  type="number"
+                  min={0}
+                  max={1000}
+                  value={field.state.value}
+                  onBlur={field.handleBlur}
+                  onChange={(event) => field.handleChange(Number(event.target.value))}
+                  aria-label="Playback priority"
+                  aria-invalid={field.state.meta.errors.length > 0}
+                />
+                <FieldMessage>{field.state.meta.errors[0]}</FieldMessage>
+                <span className="mt-1 block text-[0.68rem] text-slate-500">
+                  A linked channel plays from the provider with the lowest value first.
                 </span>
               </label>}
             </form.Field>

@@ -16,6 +16,8 @@ import {
 } from './mock-data'
 import type {
   Channel,
+  ChannelLink,
+  ChannelLinkInput,
   ChannelPage,
   ChannelPreview,
   ChannelQuery,
@@ -614,6 +616,17 @@ export class FetchIptvApiClient implements IptvApiClient {
     })
   }
 
+  async getChannelLinks(channelId: string): Promise<ChannelLink[]> {
+    return this.request(`${API_PATHS.channels}/${encodeURIComponent(channelId)}/links`, (value) => asObjectArray<ChannelLink>(value, 'Channel links response'))
+  }
+
+  async setChannelLink(channelId: string, linkedChannelId: string, input: ChannelLinkInput): Promise<ChannelLink[]> {
+    return this.request(`${API_PATHS.channels}/${encodeURIComponent(channelId)}/links/${encodeURIComponent(linkedChannelId)}`, (value) => asObjectArray<ChannelLink>(value, 'Channel links response'), {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    })
+  }
+
   async setChannelName(channelId: string, nameOverride: string | null): Promise<Channel> {
     return this.request(`${API_PATHS.channels}/${encodeURIComponent(channelId)}/name`, (value) => asObject<Channel>(value, 'Channel name response'), {
       method: 'PATCH',
@@ -1049,6 +1062,7 @@ export class FetchIptvApiClient implements IptvApiClient {
 export class MockIptvApiClient implements IptvApiClient {
   private readonly sources: Source[] = mockSources.map((source) => ({ ...source }))
   private readonly syncJobs = new Map<string, SourceSyncStatus>()
+  private readonly channelLinks = new Map<string, ChannelLink[]>()
   private readonly operatorScopes = new Map<string, OperatorScopeResponse>()
   private readonly operatorRevisions = new Map<string, OperatorRevisionResponse[]>()
   private readonly reconciliationRevisions = new Map<string, ReconciliationRevision[]>()
@@ -1174,6 +1188,7 @@ export class MockIptvApiClient implements IptvApiClient {
       refreshIntervalSeconds: 0,
       lastRefreshedAt: null,
       maxConnections: 1,
+      playbackPriority: 100,
       timezone: input.timezone?.trim() || 'UTC',
       enabled: true,
       alternativeBaseUrls: input.alternativeBaseUrls ?? [],
@@ -1259,6 +1274,7 @@ export class MockIptvApiClient implements IptvApiClient {
     const source = this.sources.find((source) => source.id === id)
     if (source) {
       if (input.maxConnections !== undefined) source.maxConnections = input.maxConnections
+      if (input.playbackPriority !== undefined) source.playbackPriority = input.playbackPriority
       if (input.timezone !== undefined) source.timezone = input.timezone
       if (input.enabled !== undefined) source.enabled = input.enabled
     }
@@ -1330,6 +1346,40 @@ export class MockIptvApiClient implements IptvApiClient {
 
   async setChannelEnabled(_channelId: string, _enabled: boolean): Promise<SaveResult> {
     return { ok: true, message: 'Channel updated.' }
+  }
+
+  async getChannelLinks(channelId: string): Promise<ChannelLink[]> {
+    return (this.channelLinks.get(channelId) ?? []).map((link) => ({ ...link }))
+  }
+
+  async setChannelLink(channelId: string, linkedChannelId: string, input: ChannelLinkInput): Promise<ChannelLink[]> {
+    const linked = mockChannels.find((item) => item.id === linkedChannelId)
+    if (!linked || channelId === linkedChannelId) throw new IptvApiError({ type: 'not-found', title: 'Not found', status: 404, detail: 'Channel not found' })
+    const links = this.channelLinks.get(channelId) ?? []
+    const reviewStatus = input.decision === 'link' ? 'manual' : 'rejected'
+    const existing = links.find((link) => link.linkedChannelId === linkedChannelId)
+    if (existing) {
+      existing.reviewStatus = reviewStatus
+      existing.method = 'manual'
+      existing.confidence = 1
+      existing.position = input.position ?? 0
+    } else {
+      links.push({
+        linkedChannelId,
+        linkedChannelName: linked.outputName,
+        linkedChannelEnabled: linked.enabled,
+        providerAccountId: null,
+        providerName: linked.providers[0] ?? null,
+        streamHealth: 'alive',
+        method: 'manual',
+        confidence: 1,
+        reviewStatus,
+        position: input.position ?? 0,
+      })
+    }
+    links.sort((left, right) => Number(['review', 'rejected'].includes(left.reviewStatus)) - Number(['review', 'rejected'].includes(right.reviewStatus)) || left.position - right.position)
+    this.channelLinks.set(channelId, links)
+    return this.getChannelLinks(channelId)
   }
 
   async setChannelName(channelId: string, nameOverride: string | null): Promise<Channel> {

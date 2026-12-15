@@ -70,6 +70,19 @@ The relay removes `applied` and `review` links that do not match after a refresh
 
 If automatic linking fails, the relay writes a warning to the log. The refresh continues.
 
+### Manage links in the web UI
+
+To see the links of a channel, open **Channels** and click the link button in the **Links** column. The dialog shows each linked channel with its provider and stream health.
+
+In the dialog, you can do these tasks:
+
+- Click the arrow buttons to change the fallback order.
+- Click the unlink button to remove a link. The link then has the `rejected` status.
+- Click **Link** to approve a `review` link or to restore a `rejected` link.
+- Type a channel name in the search field, and then click **Link** to add a manual link.
+
+To set the playback priority of a provider, open **Sources** and edit the source. Refer to [playback priority](sources.md#playback-priority). The API for links is in [channel links](../api/channels.md#channel-links).
+
 ## Groups
 
 List groups with channel counts:

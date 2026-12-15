@@ -11,8 +11,9 @@ import {
   useTable,
   type SortingState,
 } from '@tanstack/react-table'
-import { ArrowUpDown, ChevronLeft, ChevronRight, Eye, Pencil, Power, Search } from 'lucide-react'
+import { ArrowUpDown, ChevronLeft, ChevronRight, Eye, Link2, Pencil, Power, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { ChannelLinksDialog } from '@/components/channel-links-dialog'
 import { HealthBadge } from '@/components/health-badge'
 import { LoadingPage } from '@/components/loading-page'
 import { PageHeader } from '@/components/page-header'
@@ -136,6 +137,7 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
   const pageCount = Math.ceil(total / PAGE_SIZE)
   const [sorting, setSorting] = useState<SortingState>([{ id: 'number', desc: false }])
   const [previewChannels, setPreviewChannels] = useState<{ id: string; name: string }[]>([])
+  const [linksChannel, setLinksChannel] = useState<{ id: string; name: string } | null>(null)
 
   const channelToggle = useMutation({
     mutationFn: ({ channelId, enabled }: { channelId: string; enabled: boolean }) =>
@@ -200,6 +202,16 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
         {info.getValue() ? 'On' : 'Off'}
       </Button>
     ) }),
+    columnHelper.display({ id: 'links', header: 'Links', cell: (info) => (
+      <Button
+        variant="ghost"
+        size="sm"
+        aria-label={`Linked sources for ${info.row.original.outputName}`}
+        onClick={() => setLinksChannel({ id: info.row.original.id, name: info.row.original.outputName })}
+      >
+        <Link2 aria-hidden="true" className="size-4" />
+      </Button>
+    ) }),
     columnHelper.display({ id: 'preview', header: 'Preview', cell: (info) => (
       <Button
         variant="ghost"
@@ -227,6 +239,14 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
   return (
     <>
       <PageHeader eyebrow="Lineup" title="Channels" description="Inspect normalized channel identity, alternate streams, groups, codecs, and health-derived primary ordering. Toggle channels and groups to control Jellyfin output." />
+      {linksChannel ? (
+        <ChannelLinksDialog
+          client={client}
+          channelId={linksChannel.id}
+          channelName={linksChannel.name}
+          onClose={() => setLinksChannel(null)}
+        />
+      ) : null}
       {previewChannels.map((channel) => (
         <StreamPreview
           key={channel.id}
@@ -319,7 +339,7 @@ export function ChannelsPage({ client = apiClient }: { client?: IptvApiClient })
             </TableHeader>
             <TableBody>
               {table.getRowModel().rows.length === 0
-                ? <TableRow><TableCell colSpan={8} className="py-8 text-center text-slate-500">No channels found.</TableCell></TableRow>
+                ? <TableRow><TableCell colSpan={9} className="py-8 text-center text-slate-500">No channels found.</TableCell></TableRow>
                 : table.getRowModel().rows.map((row) => (
                   <TableRow key={row.id}>{row.getAllCells().map((cell) => <TableCell key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</TableCell>)}</TableRow>
                 ))

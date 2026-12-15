@@ -2486,6 +2486,11 @@ pub struct ChannelLinkRow {
     pub linked_channel_name: String,
     pub linked_channel_enabled: bool,
     pub linked_provider_account_id: Option<Uuid>,
+    /// The name of the provider account of the linked channel.
+    pub linked_provider_name: Option<String>,
+    /// The best health status of the streams of the linked channel. `None`
+    /// when the linked channel has no stream.
+    pub linked_stream_health: Option<String>,
     pub method: String,
     pub confidence: f32,
     pub review_status: String,
@@ -2824,12 +2829,27 @@ impl CatalogRepository {
                 lc.name AS linked_channel_name,
                 lc.enabled AS linked_channel_enabled,
                 lc.provider_account_id AS linked_provider_account_id,
+                pa.name AS linked_provider_name,
+                (
+                    SELECT ps.health_status
+                    FROM channel_streams cs
+                    JOIN provider_streams ps ON ps.id = cs.provider_stream_id
+                    WHERE cs.channel_id = lc.id
+                    ORDER BY CASE ps.health_status
+                        WHEN 'alive' THEN 0
+                        WHEN 'unknown' THEN 1
+                        WHEN 'checking' THEN 2
+                        ELSE 3
+                    END
+                    LIMIT 1
+                ) AS linked_stream_health,
                 cl.method,
                 cl.confidence,
                 cl.review_status,
                 cl.position
             FROM channel_links cl
             JOIN channels lc ON lc.id = cl.linked_channel_id
+            LEFT JOIN provider_accounts pa ON pa.id = lc.provider_account_id
             WHERE cl.channel_id = $1
             ORDER BY
                 cl.review_status IN ('applied', 'manual') DESC,
