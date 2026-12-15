@@ -198,6 +198,8 @@ describe('management pages', () => {
     expect(screen.getByText(/Shared upstreams/).previousSibling).toHaveTextContent('3')
     expect(screen.getByText(/HTTP/)).toBeInTheDocument()
     expect(screen.getAllByRole('progressbar')).toHaveLength(3)
+    expect(screen.getByText('provider-backup')).toBeInTheDocument()
+    expect(screen.getAllByText(/Now on/)).toHaveLength(1)
   })
 
   it('terminates a selected session after confirmation', async () => {

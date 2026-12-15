@@ -234,6 +234,7 @@ export const mockSessions: Session[] = [
   },
   {
     providerPoolId: 'provider-prime',
+    activeProviderPoolId: 'provider-backup',
     sourceId: 'source-brand-hevc',
     adapter: 'vlc',
     configuredGeneration: 9,

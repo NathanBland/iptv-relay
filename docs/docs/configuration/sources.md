@@ -60,6 +60,8 @@ A process adapter session can move to another provider stream when its input sto
 
 A process starts before it connects to the provider. Thus a startup failure of a process adapter shows as a quick stop, and recovery moves to the next stream.
 
+The **Sessions** page shows the active provider pool. When a session moves to another pool, the page shows **Now on** and the new pool.
+
 ## Add a source with the API
 
 Create an M3U source:
