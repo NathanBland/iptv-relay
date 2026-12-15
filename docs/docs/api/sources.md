@@ -24,7 +24,7 @@ curl http://localhost:8080/api/v1/sources \
   -H "Authorization: Bearer $IPTV_ADMIN_BOOTSTRAP_TOKEN"
 ```
 
-The response includes `refreshIntervalSeconds`, `lastRefreshedAt`, `maxConnections`, `timezone`, and `enabled` for each source.
+The response includes `refreshIntervalSeconds`, `lastRefreshedAt`, `maxConnections`, `timezone`, `enabled`, and `playbackPriority` for each source.
 
 The optional `timezone` value defaults to `UTC`.
 Use a valid IANA timezone name for XMLTV timestamps without an explicit offset.
@@ -108,6 +108,8 @@ curl -X PATCH http://localhost:8080/api/v1/sources/{source_id} \
 ```
 
 The endpoint rejects `maxConnections` values less than 1.
+
+The optional `playbackPriority` value sets the order of provider accounts in a playback plan. A lower value plays first. The default value is 100. The endpoint rejects values less than 0 or more than 1000. An XMLTV source ignores this value.
 
 ## Set the refresh interval
 

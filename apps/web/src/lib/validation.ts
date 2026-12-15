@@ -72,6 +72,7 @@ export const sourceSchema = z.object({
 
 export const sourceUpdateSchema = z.object({
   maxConnections: z.number().int('Use a whole number.').min(1, 'Use at least one connection.'),
+  playbackPriority: z.number().int('Use a whole number.').min(0, 'Use 0 or more.').max(1000, 'Use 1000 or less.'),
   timezone: nonBlank('Enter a timezone.'),
   enabled: z.boolean(),
   alternativeBaseUrls: z.string(),

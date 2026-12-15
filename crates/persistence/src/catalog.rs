@@ -2441,6 +2441,12 @@ pub struct ChannelPlaybackCandidateRow {
     /// Largest provider burst measured from live sessions, in milliseconds.
     pub measured_burst_ms: Option<i32>,
     pub alternative_base_urls: serde_json::Value,
+    /// The channel that owns this stream. It differs from `channel_id` when
+    /// the stream comes from a linked channel.
+    pub stream_channel_id: Uuid,
+    /// Zero for a stream of the channel itself. A linked channel has the
+    /// value `1 + position` of its link.
+    pub link_order: i64,
 }
 
 impl fmt::Debug for ChannelPlaybackCandidateRow {
@@ -2466,8 +2472,51 @@ impl fmt::Debug for ChannelPlaybackCandidateRow {
             .field("bitrate_kbps", &self.bitrate_kbps)
             .field("measured_peak_kbps", &self.measured_peak_kbps)
             .field("measured_burst_ms", &self.measured_burst_ms)
+            .field("stream_channel_id", &self.stream_channel_id)
+            .field("link_order", &self.link_order)
             .finish()
     }
+}
+
+/// One cross-provider link from a channel to a channel with the same programming.
+#[derive(Clone, Debug, PartialEq, FromRow, Serialize)]
+pub struct ChannelLinkRow {
+    pub channel_id: Uuid,
+    pub linked_channel_id: Uuid,
+    pub linked_channel_name: String,
+    pub linked_channel_enabled: bool,
+    pub linked_provider_account_id: Option<Uuid>,
+    /// The name of the provider account of the linked channel.
+    pub linked_provider_name: Option<String>,
+    /// The best health status of the streams of the linked channel. `None`
+    /// when the linked channel has no stream.
+    pub linked_stream_health: Option<String>,
+    pub method: String,
+    pub confidence: f32,
+    pub review_status: String,
+    pub position: i32,
+}
+
+/// An operator decision for one channel link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelLinkDecision {
+    /// Use the linked channel as a fallback. Automatic linking keeps the link.
+    Link,
+    /// Do not use the linked channel. Automatic linking does not restore it.
+    Unlink,
+}
+
+/// Keeps the first row of each provider stream and keeps the row order.
+///
+/// A stream can belong to the channel and to a linked channel. The first row
+/// has the better position.
+fn unique_playback_candidates(
+    rows: Vec<ChannelPlaybackCandidateRow>,
+) -> Vec<ChannelPlaybackCandidateRow> {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.into_iter()
+        .filter(|row| seen.insert(row.provider_stream_id))
+        .collect()
 }
 
 /// The complete ordered playback policy for one canonical channel.
@@ -2483,8 +2532,13 @@ pub struct ChannelPlaybackPlan {
 impl CatalogRepository {
     /// Returns all active playback candidates with their effective pool caps.
     ///
-    /// A connection pool overrides an account cap. Candidate order prefers a
-    /// healthy stream, then the stored quality rank, then the manual priority.
+    /// A connection pool overrides an account cap. The plan holds the streams
+    /// of the channel and then the streams of each applied or manual linked
+    /// channel. A linked channel can be disabled. Candidate order puts dead
+    /// streams last. Then it prefers the lower provider playback priority,
+    /// then the channel's own streams, then the link position, then a healthy
+    /// stream, then the stored quality rank, then the manual priority. A
+    /// stream appears only one time.
     ///
     /// # Errors
     ///
@@ -2494,8 +2548,16 @@ impl CatalogRepository {
         &self,
         channel_id: Uuid,
     ) -> Result<Option<ChannelPlaybackPlan>, PersistenceError> {
-        let candidates = sqlx::query_as::<_, ChannelPlaybackCandidateRow>(
+        let rows = sqlx::query_as::<_, ChannelPlaybackCandidateRow>(
             r"
+            WITH members AS (
+                SELECT $1::uuid AS member_id, 0::bigint AS link_order
+                UNION ALL
+                SELECT cl.linked_channel_id, 1::bigint + cl.position
+                FROM channel_links cl
+                WHERE cl.channel_id = $1
+                  AND cl.review_status IN ('applied', 'manual')
+            )
             SELECT
                 c.id AS channel_id,
                 c.name AS channel_name,
@@ -2514,10 +2576,13 @@ impl CatalogRepository {
                 ps.health_status,
                 COALESCE(sm.average_bitrate_kbps, ps.bitrate_kbps) AS bitrate_kbps,
                 sm.peak_bitrate_kbps AS measured_peak_kbps,
-                sm.burst_ms AS measured_burst_ms
-                ,pa.alternative_base_urls
+                sm.burst_ms AS measured_burst_ms,
+                pa.alternative_base_urls,
+                cs.channel_id AS stream_channel_id,
+                members.link_order
             FROM channels c
-            JOIN channel_streams cs ON cs.channel_id = c.id
+            CROSS JOIN members
+            JOIN channel_streams cs ON cs.channel_id = members.member_id
             JOIN provider_streams ps ON ps.id = cs.provider_stream_id
             JOIN provider_accounts pa ON pa.id = ps.provider_account_id
             LEFT JOIN connection_pools cp ON cp.id = pa.connection_pool_id
@@ -2531,6 +2596,9 @@ impl CatalogRepository {
               AND ps.supported
               AND ss.status = 'active'
             ORDER BY
+                ps.health_status = 'dead',
+                pa.playback_priority,
+                members.link_order,
                 CASE ps.health_status
                     WHEN 'alive' THEN 0
                     WHEN 'unknown' THEN 1
@@ -2547,6 +2615,7 @@ impl CatalogRepository {
         .fetch_all(&self.pool)
         .await?;
 
+        let candidates = unique_playback_candidates(rows);
         let Some(first) = candidates.first() else {
             return Ok(None);
         };
@@ -2556,6 +2625,287 @@ impl CatalogRepository {
             channel_revision: first.channel_revision,
             candidates,
         }))
+    }
+
+    /// Links automatic channels across provider accounts.
+    ///
+    /// The pass compares channels of different provider accounts with these
+    /// keys, in this order:
+    ///
+    /// 1. The same normalized tvg-id (method `tvg_id`, confidence 1.0).
+    /// 2. The same canonical name from `channel_aliases` (method `alias`,
+    ///    confidence 0.85).
+    /// 3. The same normalized channel name (method `name`, confidence 0.7).
+    ///
+    /// For each channel and each other provider account, the pass uses only
+    /// the best key that matches. When that key matches more than one channel
+    /// of the other account, each of those links goes to `review`. A key that
+    /// more than `MAX_LINK_GROUP` channels share is too general, and the pass
+    /// ignores it.
+    ///
+    /// The pass does not change a `manual` or a `rejected` link. It deletes
+    /// each `applied` or `review` link that no longer matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::Database`] when a query fails.
+    #[allow(clippy::too_many_lines)]
+    pub async fn reconcile_channel_links(&self) -> Result<ChannelLinkStats, PersistenceError> {
+        const MAX_LINK_GROUP: i64 = 32;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '300s'")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('channel_links', 0))")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(
+            r"
+            CREATE TEMP TABLE channel_link_matches ON COMMIT DROP AS
+            WITH named AS (
+                SELECT c.id AS channel_id,
+                       c.provider_account_id,
+                       c.canonical_key,
+                       normalize_channel_alias_key(c.name) AS name_key
+                FROM channels c
+                WHERE c.managed_by = 'automatic'
+                  AND c.provider_account_id IS NOT NULL
+            ), alias_keys AS (
+                SELECT normalize_channel_alias_key(ca.alias) AS name_key,
+                       min(normalize_channel_alias_key(ca.canonical_name)) AS canonical_key
+                FROM channel_aliases ca
+                GROUP BY 1
+                UNION ALL
+                SELECT DISTINCT
+                       normalize_channel_alias_key(ca.canonical_name),
+                       normalize_channel_alias_key(ca.canonical_name)
+                FROM channel_aliases ca
+            ), channel_alias AS (
+                SELECT n.channel_id, min(ak.canonical_key) AS canonical_key
+                FROM named n
+                JOIN alias_keys ak ON ak.name_key = n.name_key
+                WHERE n.name_key <> ''
+                GROUP BY n.channel_id
+            ), keys AS (
+                SELECT channel_id, provider_account_id, 1 AS method_rank,
+                       lower(btrim(canonical_key)) AS match_key
+                FROM named
+                WHERE canonical_key IS NOT NULL
+                  AND btrim(canonical_key) <> ''
+                  AND canonical_key NOT LIKE 'stream:%'
+                UNION ALL
+                SELECT n.channel_id, n.provider_account_id, 2, ca.canonical_key
+                FROM named n
+                JOIN channel_alias ca ON ca.channel_id = n.channel_id
+                WHERE ca.canonical_key <> ''
+                UNION ALL
+                SELECT channel_id, provider_account_id, 3, name_key
+                FROM named
+                WHERE name_key <> ''
+            ), usable_keys AS (
+                SELECT channel_id, provider_account_id, method_rank, match_key
+                FROM (
+                    SELECT keys.*,
+                           count(*) OVER (PARTITION BY method_rank, match_key) AS group_size
+                    FROM keys
+                ) counted
+                WHERE group_size <= $1
+            ), pairs AS (
+                SELECT a.channel_id,
+                       b.channel_id AS linked_channel_id,
+                       b.provider_account_id AS linked_provider_account_id,
+                       min(a.method_rank) AS method_rank
+                FROM usable_keys a
+                JOIN usable_keys b
+                  ON b.method_rank = a.method_rank
+                 AND b.match_key = a.match_key
+                 AND b.provider_account_id <> a.provider_account_id
+                GROUP BY a.channel_id, b.channel_id, b.provider_account_id
+            ), best AS (
+                SELECT pairs.*,
+                       min(method_rank) OVER (
+                           PARTITION BY channel_id, linked_provider_account_id
+                       ) AS best_rank
+                FROM pairs
+            ), chosen AS (
+                SELECT best.*,
+                       count(*) OVER (
+                           PARTITION BY channel_id, linked_provider_account_id
+                       ) AS candidates
+                FROM best
+                WHERE method_rank = best_rank
+            )
+            SELECT channel_id,
+                   linked_channel_id,
+                   CASE method_rank
+                       WHEN 1 THEN 'tvg_id'
+                       WHEN 2 THEN 'alias'
+                       ELSE 'name'
+                   END AS method,
+                   CASE method_rank
+                       WHEN 1 THEN 1.0
+                       WHEN 2 THEN 0.85
+                       ELSE 0.7
+                   END::real AS confidence,
+                   CASE WHEN candidates = 1 THEN 'applied' ELSE 'review' END AS review_status
+            FROM chosen
+            ",
+        )
+        .bind(MAX_LINK_GROUP)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            r"
+            INSERT INTO channel_links
+                (channel_id, linked_channel_id, method, confidence, review_status)
+            SELECT channel_id, linked_channel_id, method, confidence, review_status
+            FROM channel_link_matches
+            ON CONFLICT (channel_id, linked_channel_id) DO UPDATE SET
+                method = EXCLUDED.method,
+                confidence = EXCLUDED.confidence,
+                review_status = EXCLUDED.review_status,
+                updated_at = now()
+            WHERE channel_links.review_status IN ('applied', 'review')
+              AND (channel_links.method, channel_links.confidence, channel_links.review_status)
+                  IS DISTINCT FROM
+                  (EXCLUDED.method, EXCLUDED.confidence, EXCLUDED.review_status)
+            ",
+        )
+        .execute(&mut *transaction)
+        .await?;
+
+        let links_removed: i64 = sqlx::query(
+            r"
+            DELETE FROM channel_links cl
+            WHERE cl.review_status IN ('applied', 'review')
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM channel_link_matches m
+                  WHERE m.channel_id = cl.channel_id
+                    AND m.linked_channel_id = cl.linked_channel_id
+              )
+            ",
+        )
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+        .try_into()
+        .unwrap_or(i64::MAX);
+
+        let (links_applied, review_queued): (i64, i64) = sqlx::query_as(
+            r"
+            SELECT count(*) FILTER (WHERE review_status = 'applied'),
+                   count(*) FILTER (WHERE review_status = 'review')
+            FROM channel_links
+            ",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(ChannelLinkStats {
+            links_applied,
+            review_queued,
+            links_removed,
+        })
+    }
+
+    /// Lists the links of one channel in playback order.
+    ///
+    /// The list includes links in review and operator unlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::Database`] when the query fails.
+    pub async fn list_channel_links(
+        &self,
+        channel_id: Uuid,
+    ) -> Result<Vec<ChannelLinkRow>, PersistenceError> {
+        let rows = sqlx::query_as::<_, ChannelLinkRow>(
+            r"
+            SELECT
+                cl.channel_id,
+                cl.linked_channel_id,
+                lc.name AS linked_channel_name,
+                lc.enabled AS linked_channel_enabled,
+                lc.provider_account_id AS linked_provider_account_id,
+                pa.name AS linked_provider_name,
+                (
+                    SELECT ps.health_status
+                    FROM channel_streams cs
+                    JOIN provider_streams ps ON ps.id = cs.provider_stream_id
+                    WHERE cs.channel_id = lc.id
+                    ORDER BY CASE ps.health_status
+                        WHEN 'alive' THEN 0
+                        WHEN 'unknown' THEN 1
+                        WHEN 'checking' THEN 2
+                        ELSE 3
+                    END
+                    LIMIT 1
+                ) AS linked_stream_health,
+                cl.method,
+                cl.confidence,
+                cl.review_status,
+                cl.position
+            FROM channel_links cl
+            JOIN channels lc ON lc.id = cl.linked_channel_id
+            LEFT JOIN provider_accounts pa ON pa.id = lc.provider_account_id
+            WHERE cl.channel_id = $1
+            ORDER BY
+                cl.review_status IN ('applied', 'manual') DESC,
+                cl.position,
+                lc.name,
+                cl.linked_channel_id
+            ",
+        )
+        .bind(channel_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Records an operator decision for one channel link.
+    ///
+    /// A link decision gives the review status `manual`. An unlink decision
+    /// gives the review status `rejected`. Automatic linking does not change
+    /// either status. `position` orders the applied links of the channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::Database`] when the query fails, for
+    /// example when a channel does not exist or both IDs are the same.
+    pub async fn set_channel_link(
+        &self,
+        channel_id: Uuid,
+        linked_channel_id: Uuid,
+        decision: ChannelLinkDecision,
+        position: i32,
+    ) -> Result<(), PersistenceError> {
+        let review_status = match decision {
+            ChannelLinkDecision::Link => "manual",
+            ChannelLinkDecision::Unlink => "rejected",
+        };
+        sqlx::query(
+            r"
+            INSERT INTO channel_links
+                (channel_id, linked_channel_id, method, confidence,
+                 review_status, position)
+            VALUES ($1, $2, 'manual', 1, $3, $4)
+            ON CONFLICT (channel_id, linked_channel_id) DO UPDATE SET
+                method = 'manual',
+                confidence = 1,
+                review_status = EXCLUDED.review_status,
+                position = EXCLUDED.position,
+                updated_at = now()
+            ",
+        )
+        .bind(channel_id)
+        .bind(linked_channel_id)
+        .bind(review_status)
+        .bind(position.max(0))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Returns the highest-priority active stream URL for the given channel.
@@ -4420,6 +4770,17 @@ impl CatalogRepository {
         .await?;
         Ok(rows)
     }
+}
+
+/// The result of one automatic channel link pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ChannelLinkStats {
+    /// Automatic links that the playback plan uses.
+    pub links_applied: i64,
+    /// Ambiguous automatic links that wait for an operator decision.
+    pub review_queued: i64,
+    /// Automatic links that no longer match and that the pass deleted.
+    pub links_removed: i64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -8488,12 +8849,50 @@ mod tests {
             bitrate_kbps: Some(8_000),
             measured_peak_kbps: None,
             measured_burst_ms: None,
+            stream_channel_id: channel_id,
+            link_order: 0,
         };
         let rendered = format!("{candidate:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(rendered.contains(&channel_id.to_string()));
         assert!(!rendered.contains("provider.test"));
         assert!(!rendered.contains("secret ciphertext"));
+    }
+
+    #[test]
+    fn unique_playback_candidates_keep_the_first_row_of_each_stream() {
+        let shared = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let row = |stream_id: Uuid, link_order: i64| ChannelPlaybackCandidateRow {
+            alternative_base_urls: serde_json::json!([]),
+            channel_id: Uuid::from_u128(1),
+            channel_name: "Network One".to_owned(),
+            channel_revision: 1,
+            provider_stream_id: stream_id,
+            source_snapshot_id: Uuid::from_u128(2),
+            provider_account_id: Uuid::from_u128(3),
+            provider_revision: 1,
+            provider_pool_id: Uuid::from_u128(3),
+            max_connections: 1,
+            input_adapter: "auto".to_owned(),
+            stream_url: String::new(),
+            url_secret_ciphertext: None,
+            priority: 0,
+            quality_rank: 0,
+            health_status: "alive".to_owned(),
+            bitrate_kbps: None,
+            measured_peak_kbps: None,
+            measured_burst_ms: None,
+            stream_channel_id: Uuid::from_u128(1),
+            link_order,
+        };
+        let unique =
+            unique_playback_candidates(vec![row(shared, 0), row(other, 1), row(shared, 1)]);
+        let order: Vec<_> = unique
+            .iter()
+            .map(|row| (row.provider_stream_id, row.link_order))
+            .collect();
+        assert_eq!(order, vec![(shared, 0), (other, 1)]);
     }
 
     #[test]

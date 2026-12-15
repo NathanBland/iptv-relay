@@ -6,11 +6,11 @@ use std::{
 
 use iptv_domain::Timestamp;
 use iptv_persistence::{
-    BUILTIN_EVENT_TEMPLATE_ID, CatalogRepository, CreateChannelAliasInput, CreateEventTemplate,
-    CreateRecordingInput, CreateRecordingRuleInput, CreateStreamProfileInput, CreateUserInput,
-    Database, ENVIRONMENT_OUTPUT_PROFILE_ID, ENVIRONMENT_OUTPUT_PROFILE_NAME, EventScanSettings,
-    EventTemplateQuery, EventTemplateUpdate, JobRepository, MasterKey, NewJob, NewSource,
-    OperatorSettingOverrides, OutputProfileTokenHash, PersistenceError, ProgrammeQuery,
+    BUILTIN_EVENT_TEMPLATE_ID, CatalogRepository, ChannelLinkDecision, CreateChannelAliasInput,
+    CreateEventTemplate, CreateRecordingInput, CreateRecordingRuleInput, CreateStreamProfileInput,
+    CreateUserInput, Database, ENVIRONMENT_OUTPUT_PROFILE_ID, ENVIRONMENT_OUTPUT_PROFILE_NAME,
+    EventScanSettings, EventTemplateQuery, EventTemplateUpdate, JobRepository, MasterKey, NewJob,
+    NewSource, OperatorSettingOverrides, OutputProfileTokenHash, PersistenceError, ProgrammeQuery,
     ProviderReconciliationFinalization, ProviderReconciliationPhase,
     ProviderReconciliationProgress, ProviderReconciliationUpdate, SourceKind,
     SourceRefreshScheduleResult, SourceRepository, SourceUpdate, StreamHealthUpdate,
@@ -2770,6 +2770,405 @@ async fn playback_plan_uses_ranked_candidates_and_effective_pool_caps() {
     drop_isolated_schema(&admin, &schema).await;
 }
 
+/// Inserts one provider account, one channel, and the given streams.
+///
+/// Each call needs a new provider account. Returns the stream IDs in the input order.
+async fn insert_link_test_channel(
+    pool: &sqlx::PgPool,
+    account_id: uuid::Uuid,
+    channel_id: uuid::Uuid,
+    enabled: bool,
+    streams: &[&str],
+) -> Vec<uuid::Uuid> {
+    sqlx::query(
+        r"
+        INSERT INTO provider_accounts
+            (id, name, source_type, base_url_template, max_connections)
+        VALUES ($1, $2, 'm3u', 'https://provider.test/', 2)
+        ",
+    )
+    .bind(account_id)
+    .bind(format!("link-provider-{account_id}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r"
+        INSERT INTO channels
+            (id, channel_number, name, provider_account_id, canonical_key, enabled)
+        VALUES ($1, $2, 'Network One', $3, $4, $5)
+        ",
+    )
+    .bind(channel_id)
+    .bind(format!("link-{channel_id}"))
+    .bind(account_id)
+    .bind(format!("link:{channel_id}"))
+    .bind(enabled)
+    .execute(pool)
+    .await
+    .unwrap();
+    let snapshot_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        r"
+        INSERT INTO source_snapshots
+            (id, provider_account_id, kind, status, checksum_sha256,
+             byte_count, record_count)
+        VALUES ($1, $2, 'm3u', 'active', $3, 1, 1)
+        ",
+    )
+    .bind(snapshot_id)
+    .bind(account_id)
+    .bind(format!("link-{snapshot_id}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut ids = Vec::new();
+    for (index, health) in streams.iter().enumerate() {
+        let stream_id = uuid::Uuid::now_v7();
+        ids.push(stream_id);
+        sqlx::query(
+            r"
+            INSERT INTO provider_streams
+                (id, snapshot_id, provider_account_id, stable_key, name,
+                 url_template, supported, health_status)
+            VALUES ($1, $2, $3, $4, 'Network One', $5, true, $6)
+            ",
+        )
+        .bind(stream_id)
+        .bind(snapshot_id)
+        .bind(account_id)
+        .bind(format!("link-stream-{stream_id}"))
+        .bind(format!("https://provider.test/{stream_id}.ts"))
+        .bind(*health)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r"
+            INSERT INTO channel_streams (channel_id, provider_stream_id, priority)
+            VALUES ($1, $2, $3)
+            ",
+        )
+        .bind(channel_id)
+        .bind(stream_id)
+        .bind(i32::try_from(index).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    ids
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn playback_plan_appends_streams_of_linked_channels() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let catalog = CatalogRepository::new(pool.clone());
+    let provider_a = uuid::Uuid::now_v7();
+    let provider_b = uuid::Uuid::now_v7();
+    let provider_c = uuid::Uuid::now_v7();
+    let primary = uuid::Uuid::now_v7();
+    let linked = uuid::Uuid::now_v7();
+    let in_review = uuid::Uuid::now_v7();
+
+    let primary_streams =
+        insert_link_test_channel(&pool, provider_a, primary, true, &["dead", "alive"]).await;
+    // The linked channel is disabled. Its streams still serve as fallbacks.
+    let linked_streams =
+        insert_link_test_channel(&pool, provider_b, linked, false, &["alive"]).await;
+    let review_streams =
+        insert_link_test_channel(&pool, provider_c, in_review, true, &["alive"]).await;
+
+    sqlx::query(
+        r"
+        INSERT INTO channel_links
+            (channel_id, linked_channel_id, method, confidence, review_status)
+        VALUES ($1, $2, 'tvg_id', 1, 'applied'),
+               ($1, $3, 'name', 0.5, 'review')
+        ",
+    )
+    .bind(primary)
+    .bind(linked)
+    .bind(in_review)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let plan = catalog
+        .channel_playback_plan(primary)
+        .await
+        .unwrap()
+        .expect("playback plan");
+    let order: Vec<_> = plan
+        .candidates
+        .iter()
+        .map(|candidate| candidate.provider_stream_id)
+        .collect();
+    assert_eq!(
+        order,
+        vec![primary_streams[1], linked_streams[0], primary_streams[0]]
+    );
+    assert_eq!(plan.channel_id, primary);
+    assert_eq!(plan.candidates[1].channel_id, primary);
+    assert_eq!(plan.candidates[1].stream_channel_id, linked);
+    assert_eq!(plan.candidates[1].link_order, 1);
+    assert_eq!(plan.candidates[1].provider_pool_id, provider_b);
+    assert!(!order.contains(&review_streams[0]));
+
+    // A lower provider playback priority plays first. Dead streams stay last.
+    sqlx::query("UPDATE provider_accounts SET playback_priority = 10 WHERE id = $1")
+        .bind(provider_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let plan = catalog
+        .channel_playback_plan(primary)
+        .await
+        .unwrap()
+        .expect("playback plan");
+    let order: Vec<_> = plan
+        .candidates
+        .iter()
+        .map(|candidate| candidate.provider_stream_id)
+        .collect();
+    assert_eq!(
+        order,
+        vec![linked_streams[0], primary_streams[1], primary_streams[0]]
+    );
+    assert!(
+        sqlx::query("UPDATE provider_accounts SET playback_priority = 1001 WHERE id = $1")
+            .bind(provider_b)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE provider_accounts SET playback_priority = 100 WHERE id = $1")
+        .bind(provider_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // A disabled channel has no playback plan, even with links.
+    assert!(
+        catalog
+            .channel_playback_plan(linked)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let links = catalog.list_channel_links(primary).await.unwrap();
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].linked_channel_id, linked);
+    assert!(!links[0].linked_channel_enabled);
+    assert_eq!(links[0].review_status, "applied");
+    assert_eq!(links[1].review_status, "review");
+
+    // An operator unlink removes the fallback. A manual link adds one.
+    catalog
+        .set_channel_link(primary, linked, ChannelLinkDecision::Unlink, 0)
+        .await
+        .unwrap();
+    catalog
+        .set_channel_link(primary, in_review, ChannelLinkDecision::Link, 3)
+        .await
+        .unwrap();
+    let plan = catalog
+        .channel_playback_plan(primary)
+        .await
+        .unwrap()
+        .expect("playback plan");
+    let order: Vec<_> = plan
+        .candidates
+        .iter()
+        .map(|candidate| candidate.provider_stream_id)
+        .collect();
+    assert_eq!(
+        order,
+        vec![primary_streams[1], review_streams[0], primary_streams[0]]
+    );
+    assert_eq!(plan.candidates[1].link_order, 4);
+    let links = catalog.list_channel_links(primary).await.unwrap();
+    assert_eq!(links[0].linked_channel_id, in_review);
+    assert_eq!(links[0].review_status, "manual");
+    assert_eq!(links[0].method, "manual");
+    assert_eq!(links[1].review_status, "rejected");
+
+    // A channel cannot link to itself.
+    assert!(
+        catalog
+            .set_channel_link(primary, primary, ChannelLinkDecision::Link, 0)
+            .await
+            .is_err()
+    );
+
+    // Reconciliation can delete a channel. Its links go with it.
+    sqlx::query("DELETE FROM channels WHERE id = $1")
+        .bind(in_review)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let links = catalog.list_channel_links(primary).await.unwrap();
+    assert_eq!(links.len(), 1);
+
+    drop(catalog);
+    drop(pool);
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
+async fn insert_auto_link_channel(
+    pool: &sqlx::PgPool,
+    account_id: uuid::Uuid,
+    name: &str,
+    canonical_key: &str,
+) -> uuid::Uuid {
+    let channel_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        r"
+        INSERT INTO channels
+            (id, channel_number, name, provider_account_id, canonical_key)
+        VALUES ($1, $2, $3, $4, $5)
+        ",
+    )
+    .bind(channel_id)
+    .bind(format!("auto-{channel_id}"))
+    .bind(name)
+    .bind(account_id)
+    .bind(canonical_key)
+    .execute(pool)
+    .await
+    .unwrap();
+    channel_id
+}
+
+async fn link_status(
+    pool: &sqlx::PgPool,
+    channel_id: uuid::Uuid,
+    linked_channel_id: uuid::Uuid,
+) -> Option<(String, String)> {
+    sqlx::query_as(
+        "SELECT method, review_status FROM channel_links \
+         WHERE channel_id = $1 AND linked_channel_id = $2",
+    )
+    .bind(channel_id)
+    .bind(linked_channel_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn channel_link_reconciliation_links_channels_across_providers() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let catalog = CatalogRepository::new(pool.clone());
+    let provider_a = uuid::Uuid::now_v7();
+    let provider_b = uuid::Uuid::now_v7();
+    for account_id in [provider_a, provider_b] {
+        sqlx::query(
+            r"
+            INSERT INTO provider_accounts
+                (id, name, source_type, base_url_template, max_connections)
+            VALUES ($1, $2, 'm3u', 'https://provider.test/', 2)
+            ",
+        )
+        .bind(account_id)
+        .bind(format!("auto-link-{account_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO channel_aliases (id, canonical_name, alias) VALUES ($1, 'Brand+', 'Brand Plus East')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The same tvg-id. The names differ.
+    let tvg_a = insert_auto_link_channel(&pool, provider_a, "Network One HD", "net1.test").await;
+    let tvg_b = insert_auto_link_channel(&pool, provider_b, "Other name", " NET1.test").await;
+    // The same canonical alias name.
+    let alias_a = insert_auto_link_channel(&pool, provider_a, "Brand+", "stream:a-brand").await;
+    let alias_b =
+        insert_auto_link_channel(&pool, provider_b, "Brand Plus East", "stream:b-brand").await;
+    // The same normalized name. Provider B has two matches.
+    let name_a = insert_auto_link_channel(&pool, provider_a, "Network Two", "stream:a-two").await;
+    let name_b1 = insert_auto_link_channel(&pool, provider_b, "network two", "stream:b-two").await;
+    let name_b2 =
+        insert_auto_link_channel(&pool, provider_b, "Network  Two", "stream:b-two-2").await;
+    // A channel of the same provider never links.
+    let same_provider =
+        insert_auto_link_channel(&pool, provider_a, "Network One HD", "stream:a-one").await;
+
+    // An operator unlink and a stale automatic link exist before the pass.
+    catalog
+        .set_channel_link(tvg_b, tvg_a, ChannelLinkDecision::Unlink, 0)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_links (channel_id, linked_channel_id, method, review_status) \
+         VALUES ($1, $2, 'name', 'applied')",
+    )
+    .bind(alias_a)
+    .bind(name_b1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let stats = catalog.reconcile_channel_links().await.unwrap();
+    assert_eq!(stats.links_removed, 1);
+
+    let applied = |method: &str| Some((method.to_owned(), "applied".to_owned()));
+    let review = |method: &str| Some((method.to_owned(), "review".to_owned()));
+    assert_eq!(link_status(&pool, tvg_a, tvg_b).await, applied("tvg_id"));
+    assert_eq!(
+        link_status(&pool, tvg_b, tvg_a).await,
+        Some(("manual".to_owned(), "rejected".to_owned()))
+    );
+    assert_eq!(link_status(&pool, alias_a, alias_b).await, applied("alias"));
+    assert_eq!(link_status(&pool, alias_b, alias_a).await, applied("alias"));
+    assert_eq!(link_status(&pool, name_a, name_b1).await, review("name"));
+    assert_eq!(link_status(&pool, name_a, name_b2).await, review("name"));
+    assert_eq!(link_status(&pool, name_b1, name_a).await, applied("name"));
+    assert_eq!(link_status(&pool, name_b2, name_a).await, applied("name"));
+    assert_eq!(link_status(&pool, alias_a, name_b1).await, None);
+    assert_eq!(link_status(&pool, same_provider, tvg_a).await, None);
+    assert_eq!(link_status(&pool, tvg_a, same_provider).await, None);
+    assert_eq!(stats.review_queued, 2);
+    assert_eq!(stats.links_applied, 5);
+
+    // An operator decision stays after the next pass. The pass is stable.
+    catalog
+        .set_channel_link(name_a, name_b2, ChannelLinkDecision::Link, 0)
+        .await
+        .unwrap();
+    let again = catalog.reconcile_channel_links().await.unwrap();
+    assert_eq!(again.links_removed, 0);
+    assert_eq!(
+        link_status(&pool, name_a, name_b2).await,
+        Some(("manual".to_owned(), "manual".to_owned()))
+    );
+    assert_eq!(link_status(&pool, name_a, name_b1).await, review("name"));
+
+    drop(catalog);
+    drop(pool);
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn output_profiles_resolve_rotate_and_select_channels() {
@@ -4521,10 +4920,23 @@ async fn source_configuration_and_job_management_work() {
                 max_connections: Some(4),
                 timezone: Some("America/Denver".to_owned()),
                 enabled: Some(true),
+                playback_priority: Some(25),
             },
         )
         .await
         .unwrap();
+    assert!(matches!(
+        sources
+            .update_source(
+                provider.source.id,
+                &SourceUpdate {
+                    playback_priority: Some(1001),
+                    ..SourceUpdate::default()
+                },
+            )
+            .await,
+        Err(PersistenceError::InvalidSource(_))
+    ));
     sources
         .update_source(
             guide.source.id,
@@ -4579,6 +4991,7 @@ async fn source_configuration_and_job_management_work() {
         .find(|source| source.id == provider.source.id)
         .unwrap();
     assert_eq!(listed_provider.max_connections, 4);
+    assert_eq!(listed_provider.playback_priority, 25);
     assert_eq!(listed_provider.timezone, "America/Denver");
     assert!(listed_provider.enabled);
 
