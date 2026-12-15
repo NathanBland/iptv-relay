@@ -367,8 +367,14 @@ impl FfmpegInputAdapter {
             "2".into(),
             "-i".into(),
             input.command_argument(),
-            "-map".into(),
-            "0".into(),
+        ]);
+        // An HLS master playlist lists one variant for each quality. With
+        // `-map 0`, `FFmpeg` reads all variants at the same time. The default
+        // selection reads only the best video and the best audio.
+        if !self.hls_input {
+            arguments.extend(["-map".into(), "0".into()]);
+        }
+        arguments.extend([
             "-c".into(),
             "copy".into(),
             "-f".into(),
@@ -1250,9 +1256,13 @@ mod tests {
         assert!(arguments.contains(&"-reconnect_on_network_error".to_owned()));
         assert!(!arguments.contains(&"-reconnect_at_eof".to_owned()));
         assert!(!arguments.contains(&"-reconnect_streamed".to_owned()));
+        // HLS uses the default selection, so only one variant is read.
+        assert!(!arguments.contains(&"-map".to_owned()));
 
         let direct = FfmpegInputAdapter::for_format(BrokeredInputFormat::DirectMpegTs);
         assert_eq!(direct, FfmpegInputAdapter::new());
+        let arguments = argument_strings(&direct.command(&source));
+        assert!(arguments.windows(2).any(|pair| pair == ["-map", "0"]));
     }
 
     #[test]

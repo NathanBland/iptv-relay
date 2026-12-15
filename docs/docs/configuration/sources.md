@@ -13,6 +13,18 @@ A source is an M3U playlist, an Xtream Codes account, an XMLTV guide, or a netwo
 
 The `kind` value is case-sensitive. Use the exact value from the table.
 
+## HLS streams
+
+The relay plays HLS streams from M3U sources. A stream is an HLS stream when its URL path ends in `.m3u8` or `.m3u`. The relay ignores the query string for this test.
+
+The relay plays an HLS stream through a process adapter. When the media adapter is `native-ts`, the relay uses `ffmpeg` for HLS streams. The relay keeps an explicit `vlc` adapter.
+
+The relay sends the player only a local URL. A local proxy downloads each playlist and segment from the upstream server. The proxy follows redirects and resolves relative playlist paths from the URL after the redirect.
+
+The relay uses an alternate URL only when its format agrees with the primary URL. An HLS primary URL uses only HLS alternates. A transport stream primary URL uses only transport stream alternates.
+
+The relay does not apply `#EXTVLCOPT` header directives from an M3U playlist. If a stream requires a referrer or a special User-Agent, playback can fail.
+
 ## Add a source with the API
 
 Create an M3U source:
