@@ -30,7 +30,7 @@ The playlist and XMLTV endpoints include selected channels where `enabled = true
 
 A channel link connects two channels with the same programming. Each channel can come from a different provider. Examples in this section use the made-up channel `Network One` from `Provider A` and `Provider B`.
 
-The relay keeps links in the `channel_links` table. Provider reconciliation does not change this table. When reconciliation deletes a channel, the relay also deletes the links of that channel.
+The relay keeps links in the `channel_links` table. Provider reconciliation changes only automatic links. When reconciliation deletes a channel, the relay also deletes the links of that channel.
 
 ### Playback order
 
@@ -53,6 +53,22 @@ Each link has one of these review status values:
 | `review` | No | An ambiguous automatic match. An operator must decide. |
 | `manual` | Yes | An operator link. Automatic linking does not change it. |
 | `rejected` | No | An operator unlink. Automatic linking does not restore it. |
+
+### Automatic linking
+
+After each provider refresh, the relay links automatic channels across providers. It does not link two channels from the same provider. It uses the first key that matches:
+
+| Method | Key | Confidence |
+|--------|-----|------------|
+| `tvg_id` | The `tvg-id` value, without case. | 1.0 |
+| `alias` | The canonical name from the channel aliases. | 0.85 |
+| `name` | The normalized channel name. | 0.7 |
+
+When one provider has more than one match for a channel, the relay sets each of these links to `review`. When a key matches more than 32 channels, the relay ignores that key.
+
+The relay removes `applied` and `review` links that do not match after a refresh. It does not change `manual` or `rejected` links. Load channel aliases through `POST /api/v1/channel-aliases/import`.
+
+If automatic linking fails, the relay writes a warning to the log. The refresh continues.
 
 ## Groups
 
