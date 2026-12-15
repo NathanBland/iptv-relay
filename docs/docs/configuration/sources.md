@@ -35,6 +35,20 @@ The relay tries the alternate URLs of a stream in order when the first URL fails
 
 A provider host that drops packets does not refuse the connection. These limits let the relay try the alternate URLs before the startup time ends.
 
+## Provider failover at startup
+
+The playback plan of a channel can hold streams from more than one provider pool. At startup, the relay tries the pools in plan order:
+
+1. The relay gets a slot in the pool. If the pool has no free slot, the relay goes to the next pool. It sends no request to a full pool.
+2. The relay tries each URL of the pool in order. The URL attempt limits apply.
+3. If no URL of the pool opens, the relay releases the slot and goes to the next pool.
+
+A client error, for example `404`, stops the URL attempts in a pool. The relay then tries the next pool.
+
+If every pool is full, the relay waits for a free slot in the first pool. The wait stops at the end of the startup time.
+
+The relay spreads new sessions across the alternate URLs of the first pool. This rotation does not change the order of the pools.
+
 ## Add a source with the API
 
 Create an M3U source:

@@ -740,39 +740,19 @@ struct PreparedHttpTsEndpoint {
     headers: HeaderMap,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn start_http_ts_session(
     client: Client,
     providers: Arc<DashMap<Arc<str>, ProviderSlotBroker>>,
     mut source: HttpTsSourceSpec,
     wait_for_capacity: bool,
 ) -> Result<HttpTsSession, SessionStartError> {
-    // Select an unused ordered endpoint for each new channel session. The
-    // session registry still makes same-channel viewers share the existing
-    // session before this initializer runs.
-    let active = source
-        .endpoints
-        .first()
-        .and_then(|endpoint| {
-            providers.get(endpoint.effective_pool_id(&source.key.provider_pool_id))
-        })
-        .map_or(0, |broker| broker.snapshot().active_sessions);
-    if active < source.endpoints.len() {
-        let mut endpoints = source.endpoints.clone();
-        endpoints.rotate_left(active);
-        source.endpoints = endpoints;
-    }
+    // Select an unused ordered endpoint of the primary pool for each new
+    // channel session. The session registry still makes same-channel viewers
+    // share the existing session before this initializer runs.
+    rotate_primary_pool_endpoints(&mut source, &providers);
     let diagnostics = SessionDiagnostics::new(source.key.clone(), source.channel_name.clone());
-    if let Ok(parsed) = reqwest::Url::parse(&source.endpoints[0].url)
-        && let Some(host) = parsed.host_str()
-    {
-        let server = format!(
-            "{}://{}{}",
-            parsed.scheme(),
-            host,
-            parsed.port().map_or(String::new(), |p| format!(":{p}"))
-        );
-        diagnostics.set_base_server(server);
-    }
+    set_base_server(&diagnostics, &source.endpoints[0].url);
     let selected_adapter = source.adapter_policy.selected_adapter();
     diagnostics.set_adapter(selected_adapter);
     info!(
@@ -784,60 +764,329 @@ async fn start_http_ts_session(
         "media session starting"
     );
     diagnostics.set_state(SessionState::Reserving);
-    let primary_pool_id = source.endpoints[0]
-        .effective_pool_id(&source.key.provider_pool_id)
-        .clone();
+    let input = source.adapter_policy.selected_adapter();
+    if matches!(input, SessionInputAdapter::NativeTs)
+        && !matches!(
+            source.process_input_format,
+            BrokeredInputFormat::DirectMpegTs
+        )
+    {
+        return Err(SessionStartError::ProcessInputRequiresProcessAdapter);
+    }
+    let groups = endpoint_pool_groups(&source);
+    let deadline = Instant::now() + source.startup_timeout;
+    let ring = MpegTsRing::new(source.ring);
+    let mut upstream_error: Option<SessionStartError> = None;
+    let mut reserve_error: Option<SessionStartError> = None;
+    for (number, group) in groups.iter().enumerate() {
+        if number > 0 && Instant::now() >= deadline {
+            break;
+        }
+        // A pool that is full or unknown does not stop the start. The next
+        // pool can still serve the channel.
+        let lease = match reserve_pool_group(&providers, group, &source.key) {
+            Ok(lease) => lease,
+            Err(error) => {
+                if groups.len() > 1 {
+                    info!(
+                        provider_pool_id = %group.pool_id,
+                        "media session cannot reserve this provider pool; it will try the next pool"
+                    );
+                }
+                reserve_error.get_or_insert(error);
+                continue;
+            }
+        };
+        diagnostics.set_state(SessionState::Starting);
+        let more_pools = number + 1 < groups.len();
+        match open_pool_group_input(&client, &source, group, more_pools, deadline, input, &ring)
+            .await
+        {
+            Ok(opened) => {
+                if number > 0 {
+                    set_base_server(&diagnostics, &source.endpoints[group.indexes[0]].url);
+                    info!(
+                        provider_pool_id = %group.pool_id,
+                        "media session opened the stream on an alternate provider pool"
+                    );
+                }
+                return Ok(finish_http_ts_session(
+                    client,
+                    providers,
+                    source,
+                    lease,
+                    opened,
+                    ring,
+                    diagnostics,
+                ));
+            }
+            Err(error) => {
+                drop(lease);
+                diagnostics.set_state(SessionState::Reserving);
+                if number + 1 < groups.len() {
+                    info!(
+                        provider_pool_id = %group.pool_id,
+                        "media session could not open this provider pool; it will try the next pool"
+                    );
+                }
+                upstream_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = upstream_error {
+        return Err(error);
+    }
+    // Every pool was full. When the caller can wait, wait for the first pool.
+    let first = &groups[0];
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !wait_for_capacity || remaining.is_zero() {
+        return Err(reserve_error.unwrap_or(SessionStartError::StartupTimeout));
+    }
     let broker = providers
-        .get(&primary_pool_id)
+        .get(&first.pool_id)
         .map(|broker| broker.clone())
         .ok_or_else(|| SessionStartError::UnknownProvider {
-            pool_id: Arc::clone(&primary_pool_id),
+            pool_id: Arc::clone(&first.pool_id),
         })?;
-    let lease = if wait_for_capacity {
-        broker
-            .acquire_wait(source.key.allocation_key(), source.startup_timeout)
-            .await?
-    } else {
-        broker.try_acquire(source.key.allocation_key())?
-    };
-    let lease_id = lease.lease_id();
+    let lease = broker
+        .acquire_wait(source.key.allocation_key(), remaining)
+        .await?;
     diagnostics.set_state(SessionState::Starting);
+    let opened =
+        open_pool_group_input(&client, &source, first, false, deadline, input, &ring).await?;
+    Ok(finish_http_ts_session(
+        client,
+        providers,
+        source,
+        lease,
+        opened,
+        ring,
+        diagnostics,
+    ))
+}
 
-    match source.adapter_policy.selected_adapter() {
-        SessionInputAdapter::NativeTs
-            if !matches!(
-                source.process_input_format,
-                BrokeredInputFormat::DirectMpegTs
-            ) =>
-        {
-            Err(SessionStartError::ProcessInputRequiresProcessAdapter)
-        }
-        SessionInputAdapter::NativeTs => {
-            start_native_http_ts_session(client, providers, source, lease, lease_id, diagnostics)
-                .await
-        }
-        SessionInputAdapter::Ffmpeg | SessionInputAdapter::Vlc => {
-            start_process_http_ts_session(client, source, lease, lease_id, diagnostics).await
-        }
+/// Rotates the URLs of the primary pool by its active session count.
+///
+/// The rotation spreads new channel sessions across the alternate servers of
+/// one provider. Endpoints of other pools keep their positions, so the plan
+/// order of providers does not change.
+fn rotate_primary_pool_endpoints(
+    source: &mut HttpTsSourceSpec,
+    providers: &DashMap<Arc<str>, ProviderSlotBroker>,
+) {
+    let Some(primary) = endpoint_pool_groups(source).into_iter().next() else {
+        return;
+    };
+    let active = providers
+        .get(&primary.pool_id)
+        .map_or(0, |broker| broker.snapshot().active_sessions);
+    let count = primary.indexes.len();
+    if active == 0 || active >= count {
+        return;
+    }
+    let mut rotated: Vec<HttpTsEndpoint> = primary
+        .indexes
+        .iter()
+        .map(|&index| source.endpoints[index].clone())
+        .collect();
+    rotated.rotate_left(active);
+    for (&index, endpoint) in primary.indexes.iter().zip(rotated) {
+        source.endpoints[index] = endpoint;
     }
 }
 
-async fn start_native_http_ts_session(
+/// Records the scheme, host and port of `url` as the session base server.
+fn set_base_server(diagnostics: &SessionDiagnostics, url: &str) {
+    if let Ok(parsed) = reqwest::Url::parse(url)
+        && let Some(host) = parsed.host_str()
+    {
+        let server = format!(
+            "{}://{}{}",
+            parsed.scheme(),
+            host,
+            parsed.port().map_or(String::new(), |p| format!(":{p}"))
+        );
+        diagnostics.set_base_server(server);
+    }
+}
+
+/// The endpoints of one provider pool, in plan order.
+struct PoolGroup {
+    pool_id: Arc<str>,
+    indexes: Vec<usize>,
+}
+
+/// Groups the endpoint indexes by provider pool.
+///
+/// The groups keep the order in which each pool first appears. The first
+/// group holds the primary endpoint.
+fn endpoint_pool_groups(source: &HttpTsSourceSpec) -> Vec<PoolGroup> {
+    let default = &source.key.provider_pool_id;
+    let mut groups: Vec<PoolGroup> = Vec::new();
+    for (index, endpoint) in source.endpoints.iter().enumerate() {
+        let pool_id = endpoint.effective_pool_id(default);
+        if let Some(group) = groups.iter_mut().find(|group| &group.pool_id == pool_id) {
+            group.indexes.push(index);
+        } else {
+            groups.push(PoolGroup {
+                pool_id: Arc::clone(pool_id),
+                indexes: vec![index],
+            });
+        }
+    }
+    groups
+}
+
+fn reserve_pool_group(
+    providers: &DashMap<Arc<str>, ProviderSlotBroker>,
+    group: &PoolGroup,
+    key: &HttpTsSessionKey,
+) -> Result<SlotLease, SessionStartError> {
+    let broker = providers
+        .get(&group.pool_id)
+        .map(|broker| broker.clone())
+        .ok_or_else(|| SessionStartError::UnknownProvider {
+            pool_id: Arc::clone(&group.pool_id),
+        })?;
+    Ok(broker.try_acquire(key.allocation_key())?)
+}
+
+/// The provider input that a pool group opened.
+enum OpenedInput {
+    Native {
+        response: Response,
+        opened: usize,
+    },
+    Process {
+        adapter: ProcessAdapterKind,
+        process: BrokeredProcessInputSession,
+        endpoint: CredentialBrokerEndpoint,
+    },
+}
+
+async fn open_pool_group_input(
+    client: &Client,
+    source: &HttpTsSourceSpec,
+    group: &PoolGroup,
+    more_pools: bool,
+    deadline: Instant,
+    input: SessionInputAdapter,
+    ring: &MpegTsRing,
+) -> Result<OpenedInput, SessionStartError> {
+    let process_adapter = match input {
+        SessionInputAdapter::NativeTs => {
+            let (response, opened) =
+                open_native_startup_response(client, source, &group.indexes, deadline, more_pools)
+                    .await?;
+            return Ok(OpenedInput::Native { response, opened });
+        }
+        SessionInputAdapter::Ffmpeg => ProcessAdapterKind::Ffmpeg,
+        SessionInputAdapter::Vlc => ProcessAdapterKind::Vlc,
+    };
+    let primary = &source.endpoints[group.indexes[0]];
+    let mut endpoint = crate::CredentialBrokerEndpoint::new(Arc::clone(&primary.url));
+    *endpoint.headers_mut() = primary.headers.clone();
+    endpoint.set_attempt_timeout(source.url_attempt_timeout);
+    for &index in group.indexes.iter().skip(1) {
+        let alternate = &source.endpoints[index];
+        endpoint.add_alternate(Arc::clone(&alternate.url), alternate.headers.clone());
+    }
+    let process = process_adapter
+        .start_brokered_into(
+            client.clone(),
+            endpoint.clone(),
+            source.process_input_format,
+            ring.clone(),
+        )
+        .await
+        .map_err(|_| SessionStartError::Process { adapter: input })?;
+    Ok(OpenedInput::Process {
+        adapter: process_adapter,
+        process,
+        endpoint,
+    })
+}
+
+fn finish_http_ts_session(
     client: Client,
     providers: Arc<DashMap<Arc<str>, ProviderSlotBroker>>,
     source: HttpTsSourceSpec,
     lease: SlotLease,
-    lease_id: u64,
+    opened: OpenedInput,
+    ring: MpegTsRing,
     diagnostics: Arc<SessionDiagnostics>,
-) -> Result<HttpTsSession, SessionStartError> {
-    let mut source = source;
-    let (response, opened) = open_native_startup_response(&client, &source).await?;
+) -> HttpTsSession {
+    let lease_id = lease.lease_id();
+    match opened {
+        OpenedInput::Native { response, opened } => start_native_http_ts_session(
+            client,
+            providers,
+            source,
+            NativeStart {
+                lease,
+                lease_id,
+                response,
+                opened,
+                ring,
+            },
+            diagnostics,
+        ),
+        OpenedInput::Process {
+            adapter,
+            process,
+            endpoint,
+        } => start_process_http_ts_session(
+            client,
+            source,
+            ProcessStart {
+                lease,
+                lease_id,
+                adapter,
+                process,
+                endpoint,
+                ring,
+            },
+            diagnostics,
+        ),
+    }
+}
+
+struct NativeStart {
+    lease: SlotLease,
+    lease_id: u64,
+    response: Response,
+    opened: usize,
+    ring: MpegTsRing,
+}
+
+struct ProcessStart {
+    lease: SlotLease,
+    lease_id: u64,
+    adapter: ProcessAdapterKind,
+    process: BrokeredProcessInputSession,
+    endpoint: CredentialBrokerEndpoint,
+    ring: MpegTsRing,
+}
+
+fn start_native_http_ts_session(
+    client: Client,
+    providers: Arc<DashMap<Arc<str>, ProviderSlotBroker>>,
+    mut source: HttpTsSourceSpec,
+    start: NativeStart,
+    diagnostics: Arc<SessionDiagnostics>,
+) -> HttpTsSession {
+    let NativeStart {
+        lease,
+        lease_id,
+        response,
+        opened,
+        ring,
+    } = start;
     if opened != 0 {
         let endpoint = source.endpoints.remove(opened);
         source.endpoints.insert(0, endpoint);
+        set_base_server(&diagnostics, &source.endpoints[0].url);
     }
-
-    let ring = MpegTsRing::new(source.ring);
     let endpoints = source
         .endpoints
         .into_iter()
@@ -865,7 +1114,7 @@ async fn start_native_http_ts_session(
     let abort_handle = task.abort_handle();
     drop(task);
 
-    Ok(HttpTsSession {
+    HttpTsSession {
         key: source.key,
         ring,
         lease_id,
@@ -873,40 +1122,23 @@ async fn start_native_http_ts_session(
         viewer_batch_packets: source.viewer_batch_packets,
         viewer_delay: source.viewer_delay,
         diagnostics,
-    })
+    }
 }
 
-async fn start_process_http_ts_session(
+fn start_process_http_ts_session(
     client: Client,
     source: HttpTsSourceSpec,
-    lease: SlotLease,
-    lease_id: u64,
+    start: ProcessStart,
     diagnostics: Arc<SessionDiagnostics>,
-) -> Result<HttpTsSession, SessionStartError> {
-    let adapter = source.adapter_policy.selected_adapter();
-    let primary = &source.endpoints[0];
-    let mut endpoint = crate::CredentialBrokerEndpoint::new(Arc::clone(&primary.url));
-    *endpoint.headers_mut() = primary.headers.clone();
-    endpoint.set_attempt_timeout(source.url_attempt_timeout);
-    for index in same_pool_endpoint_indexes(&source).into_iter().skip(1) {
-        let alternate = &source.endpoints[index];
-        endpoint.add_alternate(Arc::clone(&alternate.url), alternate.headers.clone());
-    }
-    let process_adapter = match adapter {
-        SessionInputAdapter::Ffmpeg => ProcessAdapterKind::Ffmpeg,
-        SessionInputAdapter::Vlc => ProcessAdapterKind::Vlc,
-        SessionInputAdapter::NativeTs => unreachable!("native adapter uses the HTTP session"),
-    };
-    let ring = MpegTsRing::new(source.ring);
-    let process = process_adapter
-        .start_brokered_into(
-            client.clone(),
-            endpoint.clone(),
-            source.process_input_format,
-            ring.clone(),
-        )
-        .await
-        .map_err(|_| SessionStartError::Process { adapter })?;
+) -> HttpTsSession {
+    let ProcessStart {
+        lease,
+        lease_id,
+        adapter: process_adapter,
+        process,
+        endpoint,
+        ring,
+    } = start;
     diagnostics.set_state(SessionState::Priming);
     monitor_process_input(ring.clone(), Arc::clone(&diagnostics));
     let process_id = Arc::new(AtomicU32::new(process.process_id().unwrap_or(0)));
@@ -927,7 +1159,7 @@ async fn start_process_http_ts_session(
         shutdown_rx,
     ));
 
-    Ok(HttpTsSession {
+    HttpTsSession {
         key: source.key,
         ring,
         lease_id,
@@ -939,7 +1171,7 @@ async fn start_process_http_ts_session(
         viewer_batch_packets: source.viewer_batch_packets,
         viewer_delay: source.viewer_delay,
         diagnostics,
-    })
+    }
 }
 
 /// Fraction of the ring, in quarters, that a paced viewer may fall behind
@@ -1475,40 +1707,26 @@ fn monitor_process_input(ring: MpegTsRing, diagnostics: Arc<SessionDiagnostics>)
     });
 }
 
-/// The endpoint indexes that use the same provider pool as the primary.
-///
-/// A startup failover can use only these endpoints, because the session holds
-/// a slot lease for the primary pool.
-fn same_pool_endpoint_indexes(source: &HttpTsSourceSpec) -> Vec<usize> {
-    let default = &source.key.provider_pool_id;
-    let primary = source.endpoints[0].effective_pool_id(default);
-    source
-        .endpoints
-        .iter()
-        .enumerate()
-        .filter(|(_, endpoint)| endpoint.effective_pool_id(default) == primary)
-        .map(|(index, _)| index)
-        .collect()
-}
-
 /// Open the first provider response for a native session.
 ///
-/// The session tries each alternate URL of the primary pool in order. It moves
-/// to the next URL only when the provider cannot be reached, does not answer
-/// in time, or returns a server error.
+/// The session tries each URL in `indexes` in order. All of them belong to one
+/// provider pool. It moves to the next URL only when the provider cannot be
+/// reached, does not answer in time, or returns a server error. When
+/// `more_pools` is true, another pool follows, so no URL here is the last URL.
 async fn open_native_startup_response(
     client: &Client,
     source: &HttpTsSourceSpec,
+    indexes: &[usize],
+    deadline: Instant,
+    more_pools: bool,
 ) -> Result<(Response, usize), SessionStartError> {
-    let indexes = same_pool_endpoint_indexes(source);
-    let deadline = Instant::now() + source.startup_timeout;
     let mut last_error = SessionStartError::StartupTimeout;
     for (attempt, &index) in indexes.iter().enumerate() {
         if Instant::now() >= deadline {
             break;
         }
         let endpoint = &source.endpoints[index];
-        let is_last = attempt + 1 == indexes.len();
+        let is_last = attempt + 1 == indexes.len() && !more_pools;
         let result = tokio::time::timeout_at(
             url_attempt_deadline(deadline, source.url_attempt_timeout, is_last),
             client
@@ -4253,9 +4471,7 @@ mod tests {
         source.add_alternate(HttpTsEndpoint::for_provider("pool-b", other_pool));
         source.add_alternate(HttpTsEndpoint::new(alternate));
 
-        let (response, index) = open_native_startup_response(&Client::new(), &source)
-            .await
-            .unwrap();
+        let (response, index) = open_primary_pool(&Client::new(), &source).await.unwrap();
         assert_eq!(index, 2);
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -4263,6 +4479,21 @@ mod tests {
     }
 
     /// Starts a server that accepts each connection but never answers.
+    async fn open_primary_pool(
+        client: &Client,
+        source: &HttpTsSourceSpec,
+    ) -> Result<(Response, usize), SessionStartError> {
+        let group = endpoint_pool_groups(source).remove(0);
+        open_native_startup_response(
+            client,
+            source,
+            &group.indexes,
+            Instant::now() + source.startup_timeout,
+            false,
+        )
+        .await
+    }
+
     async fn black_hole_upstream() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -4290,9 +4521,7 @@ mod tests {
         source.set_url_attempt_timeout(Duration::from_millis(100));
 
         let started = Instant::now();
-        let (response, index) = open_native_startup_response(&Client::new(), &source)
-            .await
-            .unwrap();
+        let (response, index) = open_primary_pool(&Client::new(), &source).await.unwrap();
         assert_eq!(index, 1);
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -4313,13 +4542,262 @@ mod tests {
         source.set_url_attempt_timeout(Duration::from_millis(100));
 
         let started = Instant::now();
-        let error = open_native_startup_response(&Client::new(), &source)
+        let error = open_primary_pool(&Client::new(), &source)
             .await
             .unwrap_err();
         assert!(matches!(error, SessionStartError::StartupTimeout));
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(240), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    /// Serves a live MPEG-TS stream at `/live` with labels from `base`.
+    async fn live_ts_upstream(base: u32, hits: Arc<std::sync::atomic::AtomicUsize>) -> String {
+        use std::convert::Infallible;
+
+        use axum::{Router, body::Body, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/live",
+            get(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let stream = async_stream::stream! {
+                        let mut next = base;
+                        loop {
+                            yield Ok::<_, Infallible>(labelled_generation(next));
+                            next = next.saturating_add(2);
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    };
+                    Body::from_stream(stream)
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}/live")
+    }
+
+    #[test]
+    fn endpoint_pool_groups_keep_the_first_appearance_order() {
+        let mut source = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "groups", 1),
+            "http://a1.test/live",
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        source.add_alternate(HttpTsEndpoint::for_provider(
+            "pool-b",
+            "http://b1.test/live",
+        ));
+        source.add_alternate(HttpTsEndpoint::new("http://a2.test/live"));
+        source.add_alternate(HttpTsEndpoint::for_provider(
+            "pool-b",
+            "http://b2.test/live",
+        ));
+        source.add_alternate(HttpTsEndpoint::for_provider(
+            "pool-c",
+            "http://c1.test/live",
+        ));
+        let groups = endpoint_pool_groups(&source);
+        let summary: Vec<_> = groups
+            .iter()
+            .map(|group| (group.pool_id.as_ref(), group.indexes.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("pool-a", vec![0, 2]),
+                ("pool-b", vec![1, 3]),
+                ("pool-c", vec![4]),
+            ]
+        );
+    }
+
+    #[test]
+    fn rotation_moves_only_the_urls_of_the_primary_pool() {
+        let mut source = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "rotation", 1),
+            "http://a1.test/live",
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        source.add_alternate(HttpTsEndpoint::for_provider(
+            "pool-b",
+            "http://b1.test/live",
+        ));
+        source.add_alternate(HttpTsEndpoint::new("http://a2.test/live"));
+        let providers = DashMap::new();
+        let broker = ProviderSlotBroker::new("pool-a", 4);
+        let held = broker.try_acquire("another-channel").unwrap();
+        providers.insert(Arc::<str>::from("pool-a"), broker);
+
+        rotate_primary_pool_endpoints(&mut source, &providers);
+        let urls: Vec<_> = source
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.url.as_ref())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://a2.test/live",
+                "http://b1.test/live",
+                "http://a1.test/live"
+            ]
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn cross_pool_startup_leases_the_alternate_pool_when_the_primary_never_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let alternate = live_ts_upstream(100, Arc::clone(&hits)).await;
+        let manager = HttpTsSessionManager::new(Client::new());
+        manager.configure_provider(ProviderSpec::new("pool-a", 1));
+        manager.configure_provider(ProviderSpec::new("pool-b", 1));
+        let mut source = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "cross-pool-black-hole", 1),
+            black_hole_upstream().await,
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        source.add_alternate(HttpTsEndpoint::for_provider("pool-b", alternate));
+        source.set_startup_timeout(Duration::from_secs(10));
+        source.set_url_attempt_timeout(Duration::from_millis(100));
+
+        let started = Instant::now();
+        let viewer = manager.open(source).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            manager.provider_snapshot("pool-a").unwrap().active_sessions,
+            0,
+            "a failed pool must release its lease"
+        );
+        assert_eq!(
+            manager.provider_snapshot("pool-b").unwrap().active_sessions,
+            1
+        );
+        let mut stream = viewer.into_byte_stream();
+        let bytes = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let bytes = stream.next().await.unwrap().unwrap();
+                if !media_labels(&bytes).is_empty() {
+                    break bytes;
+                }
+            }
+        })
+        .await
+        .expect("the alternate pool must feed the viewer");
+        assert!(media_labels(&bytes).iter().all(|label| *label >= 100));
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn cross_pool_startup_skips_a_full_pool_and_respects_each_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let alternate_hits = Arc::new(AtomicUsize::new(0));
+        let primary = live_ts_upstream(1, Arc::clone(&primary_hits)).await;
+        let alternate = live_ts_upstream(100, Arc::clone(&alternate_hits)).await;
+        let manager = HttpTsSessionManager::new(Client::new());
+        manager.configure_provider(ProviderSpec::new("pool-a", 1));
+        manager.configure_provider(ProviderSpec::new("pool-b", 1));
+
+        let occupier = manager
+            .open(native_ts_source(
+                HttpTsSessionKey::new("pool-a", "occupier", 1),
+                primary.clone(),
+                MpegTsRingConfig::new(32, 32).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+
+        let linked_source = |channel: &str| {
+            let mut source = native_ts_source(
+                HttpTsSessionKey::new("pool-a", channel, 1),
+                primary.clone(),
+                MpegTsRingConfig::new(32, 32).unwrap(),
+            );
+            source.add_alternate(HttpTsEndpoint::for_provider("pool-b", alternate.clone()));
+            source
+        };
+        let viewer = manager.open(linked_source("network-one")).await.unwrap();
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            1,
+            "a full pool must not receive a request"
+        );
+        assert_eq!(alternate_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            manager.provider_snapshot("pool-b").unwrap().active_sessions,
+            1
+        );
+
+        // Both pools are now full. A third channel cannot start.
+        let error = manager
+            .try_open(linked_source("network-two"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SessionStartError::Provider(AcquireError::AtCapacity { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(alternate_hits.load(Ordering::SeqCst), 1);
+
+        // A caller that can wait gets the first pool when it frees a slot.
+        let mut waiting = linked_source("network-three");
+        waiting.set_startup_timeout(Duration::from_secs(5));
+        let waiter = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.open(waiting).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(occupier);
+        let late_viewer = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the waiting start must finish after a slot frees")
+            .unwrap()
+            .unwrap();
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        drop(late_viewer);
+        drop(viewer);
+    }
+
+    #[tokio::test]
+    async fn cross_pool_startup_moves_to_the_next_pool_after_a_client_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let refused_hits = Arc::new(AtomicUsize::new(0));
+        let alternate_hits = Arc::new(AtomicUsize::new(0));
+        let refused =
+            startup_status_upstream(reqwest::StatusCode::NOT_FOUND, Arc::clone(&refused_hits))
+                .await;
+        let alternate = live_ts_upstream(100, Arc::clone(&alternate_hits)).await;
+        let manager = HttpTsSessionManager::new(Client::new());
+        manager.configure_provider(ProviderSpec::new("pool-a", 1));
+        manager.configure_provider(ProviderSpec::new("pool-b", 1));
+        let mut source = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "cross-pool-not-found", 1),
+            refused,
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        source.add_alternate(HttpTsEndpoint::for_provider("pool-b", alternate));
+
+        let viewer = manager.open(source).await.unwrap();
+        assert_eq!(refused_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(alternate_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            manager.provider_snapshot("pool-a").unwrap().active_sessions,
+            0
+        );
+        drop(viewer);
     }
 
     #[test]
@@ -4349,11 +4827,7 @@ mod tests {
             MpegTsRingConfig::new(32, 32).unwrap(),
         );
         refused.add_alternate(HttpTsEndpoint::for_provider("pool-b", other_pool));
-        assert!(
-            open_native_startup_response(&Client::new(), &refused)
-                .await
-                .is_err()
-        );
+        assert!(open_primary_pool(&Client::new(), &refused).await.is_err());
         assert_eq!(other_pool_hits.load(Ordering::SeqCst), 0);
 
         let primary_hits = Arc::new(AtomicUsize::new(0));
@@ -4369,11 +4843,7 @@ mod tests {
             MpegTsRingConfig::new(32, 32).unwrap(),
         );
         forbidden.add_alternate(HttpTsEndpoint::new(alternate));
-        assert!(
-            open_native_startup_response(&Client::new(), &forbidden)
-                .await
-                .is_err()
-        );
+        assert!(open_primary_pool(&Client::new(), &forbidden).await.is_err());
         assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
         assert_eq!(alternate_hits.load(Ordering::SeqCst), 0);
     }
