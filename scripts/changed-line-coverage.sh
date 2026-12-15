@@ -133,7 +133,7 @@ echo "Run coverage analysis..."
 COV_JSON=""
 WEB_LCOV=""
 if printf '%s\n' "$CHANGED_FILES" | grep -qE '\.rs$'; then
-  COV_JSON=$(cargo llvm-cov --workspace --all-features --all-targets --ignore-filename-regex 'apps/server/src/bin/(test-provider|media-acceptance|fault-acceptance|live-acceptance)\.rs' --json 2>/dev/null)
+  COV_JSON=$(cargo llvm-cov --workspace --all-features --all-targets --ignore-filename-regex 'apps/server/src/bin/(test-provider|media-acceptance|fault-acceptance|failover-acceptance|live-acceptance)\.rs' --json 2>/dev/null)
 fi
 if printf '%s\n' "$CHANGED_FILES" | grep -qE '\.(ts|tsx)$'; then
   WEB_LCOV=$(cd apps/web && CI=true pnpm run coverage >&2 && cat coverage/lcov.info)

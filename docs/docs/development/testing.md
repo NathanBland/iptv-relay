@@ -272,6 +272,8 @@ The default run includes build, unit, integration, coverage, acceptance, Compose
 
 The default run includes the Jellyfin acceptance gate with the deterministic test provider.
 
+The default run includes the cross-provider failover gate with two deterministic test providers.
+
 Override `IPTV_TEST_DATABASE_URL`, `IPTV_POSTGRES_PORT`, or `IPTV_GATEWAY_PORT` when the default values conflict.
 
 Run the runner self-test without Docker:
@@ -293,6 +295,21 @@ Run the fault-injection acceptance test:
 ```bash
 make fault-acceptance
 ```
+
+Run the cross-provider failover acceptance test:
+
+```bash
+make failover-acceptance
+```
+
+The test uses two test providers with the same channels. Provider A sends MPEG-TS through toxiproxy. Provider B sends HLS. The test makes these checks:
+
+1. The relay links the channel of provider A to the channel of provider B.
+2. When provider A sends no data before playback, the viewer gets media from provider B.
+3. When provider A stops during playback, the viewer stays connected and gets media from provider B.
+4. The session list shows provider B in `activeProviderPoolId` after each move.
+
+Set `FAILOVER_ACCEPTANCE_SECONDS` to change the steady playback check after each move. The default value is 10 seconds.
 
 Run the live-provider acceptance test:
 
