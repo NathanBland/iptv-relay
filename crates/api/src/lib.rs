@@ -35,10 +35,10 @@ use iptv_domain::{
     SettingValidationError, resolve_settings, setting_catalog,
 };
 use iptv_media::{
-    AcquireError, HttpTsEndpoint, HttpTsSessionKey, HttpTsSessionManager, HttpTsSessionSnapshot,
-    HttpTsSourceSpec, InputAdapterPolicy, MatroskaBitrates, MpegTsRingConfig, PoolSnapshot,
-    ProviderSpec, RecoveryPolicy, SessionFailureKind, SessionStartError, SessionState, SlotLease,
-    ViewerHandle,
+    AcquireError, BrokeredInputFormat, HlsBrokerConfig, HttpTsEndpoint, HttpTsSessionKey,
+    HttpTsSessionManager, HttpTsSessionSnapshot, HttpTsSourceSpec, InputAdapterPolicy,
+    MatroskaBitrates, MpegTsRingConfig, PoolSnapshot, ProviderSpec, RecoveryPolicy,
+    SessionFailureKind, SessionStartError, SessionState, SlotLease, ViewerHandle,
     slate::{
         MeasuredStreamProfile, Readiness, SlateOptions, SlateProfile, SlatedOpen, open_with_slates,
         start_lead_target, viewer_readiness,
@@ -7742,6 +7742,10 @@ fn in_memory_source_spec(
         ring,
     );
     spec.set_channel_name(channel_name.to_owned());
+    if is_hls_stream_url(&source.upstream_url) {
+        spec.set_adapter_policy(adapter_policy_for_format(spec.adapter_policy(), true));
+        spec.set_process_input_format(BrokeredInputFormat::Hls(HlsBrokerConfig::default()));
+    }
     Ok(spec)
 }
 
@@ -7786,6 +7790,8 @@ fn database_source_spec(
         InputAdapterPolicy::Auto => policy.adapter,
         explicit => explicit,
     };
+    let primary_is_hls = is_hls_stream_url(&primary_url);
+    let adapter_policy = adapter_policy_for_format(adapter_policy, primary_is_hls);
     let primary_pool_id: Arc<str> = primary.provider_pool_id.to_string().into();
     let mut spec = HttpTsSourceSpec::new(
         HttpTsSessionKey::new(
@@ -7799,6 +7805,9 @@ fn database_source_spec(
     spec.set_channel_name(plan.channel_name.clone());
     spec.set_viewer_delay(policy.pre_roll);
     spec.set_adapter_policy(adapter_policy);
+    if primary_is_hls {
+        spec.set_process_input_format(BrokeredInputFormat::Hls(HlsBrokerConfig::default()));
+    }
     // The setting range is 0..=60 seconds, so the window is always in bounds.
     // Out-of-range values keep the default policy.
     if let Ok(recovery) = RecoveryPolicy::with_window(policy.recovery_window) {
@@ -7817,12 +7826,40 @@ fn database_source_spec(
         }
     }
     for candidate in plan.candidates.iter().skip(1) {
+        let url = decrypt_stream_url(state, candidate)?;
+        // One session reads one input format. An alternate in the other
+        // format cannot replace the primary stream.
+        if is_hls_stream_url(&url) != primary_is_hls {
+            continue;
+        }
         spec.add_alternate(HttpTsEndpoint::for_provider(
             candidate.provider_pool_id.to_string(),
-            decrypt_stream_url(state, candidate)?,
+            url,
         ));
     }
     Ok(spec)
+}
+
+/// Returns true when the URL path names an HLS playlist (`.m3u8` or `.m3u`).
+fn is_hls_stream_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        std::path::Path::new(url.path())
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("m3u8") || extension.eq_ignore_ascii_case("m3u")
+            })
+    })
+}
+
+/// The native adapter reads only MPEG-TS. An HLS stream uses `FFmpeg` when
+/// the native adapter is selected. A process adapter stays as selected.
+fn adapter_policy_for_format(policy: InputAdapterPolicy, hls: bool) -> InputAdapterPolicy {
+    if hls && matches!(policy, InputAdapterPolicy::NativeTs) {
+        InputAdapterPolicy::Ffmpeg
+    } else {
+        policy
+    }
 }
 
 fn replace_url_origin(original: &str, base: &str) -> Result<String, ()> {
@@ -13879,6 +13916,55 @@ mod tests {
             database_source_spec(&app_state, &single_candidate_plan("auto"), policy_with(&[]))
                 .unwrap();
         assert_eq!(spec.adapter_policy(), InputAdapterPolicy::Auto);
+    }
+
+    #[test]
+    fn hls_stream_urls_use_a_process_adapter_and_skip_other_formats() {
+        let app_state = state();
+        for (url, hls) in [
+            ("http://provider.test/live/index.m3u8", true),
+            ("https://provider.test/play/42.M3U8?token=x", true),
+            ("http://provider.test/list.m3u", true),
+            ("http://provider.test/live/1.ts", false),
+            ("http://provider.test/live/m3u8", false),
+            ("http://provider.test/live/1.ts?format=.m3u8", false),
+        ] {
+            assert_eq!(is_hls_stream_url(url), hls, "{url}");
+        }
+
+        let mut plan = single_candidate_plan("native-ts");
+        plan.candidates[0].stream_url = "http://provider.test/live/index.m3u8".to_owned();
+        let mut hls_alternate = playback_candidate(Uuid::from_u128(50), Uuid::now_v7(), 1);
+        hls_alternate.stream_url = "http://provider.test/other/index.m3u8".to_owned();
+        let ts_alternate = playback_candidate(Uuid::from_u128(60), Uuid::now_v7(), 1);
+        plan.candidates.push(hls_alternate);
+        plan.candidates.push(ts_alternate);
+
+        let spec = database_source_spec(&app_state, &plan, policy_with(&[])).unwrap();
+        // The native adapter cannot read HLS, so `FFmpeg` reads the stream.
+        assert_eq!(spec.adapter_policy(), InputAdapterPolicy::Ffmpeg);
+        let debug = format!("{spec:?}");
+        assert!(debug.contains("process_input_format: Hls"), "{debug}");
+        assert!(debug.contains("alternate_count: 1"), "{debug}");
+
+        // An explicit process adapter stays as selected.
+        plan.candidates[0].input_adapter = "vlc".to_owned();
+        let spec = database_source_spec(&app_state, &plan, policy_with(&[])).unwrap();
+        assert_eq!(spec.adapter_policy(), InputAdapterPolicy::Vlc);
+
+        // An MPEG-TS stream keeps the native adapter and skips HLS alternates.
+        let mut plan = single_candidate_plan("native-ts");
+        let mut hls_alternate = playback_candidate(Uuid::from_u128(70), Uuid::now_v7(), 1);
+        hls_alternate.stream_url = "http://provider.test/other/index.m3u8".to_owned();
+        plan.candidates.push(hls_alternate);
+        let spec = database_source_spec(&app_state, &plan, policy_with(&[])).unwrap();
+        assert_eq!(spec.adapter_policy(), InputAdapterPolicy::NativeTs);
+        let debug = format!("{spec:?}");
+        assert!(
+            debug.contains("process_input_format: DirectMpegTs"),
+            "{debug}"
+        );
+        assert!(debug.contains("alternate_count: 0"), "{debug}");
     }
 
     #[test]

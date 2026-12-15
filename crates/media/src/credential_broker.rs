@@ -453,11 +453,19 @@ impl HlsBrokerState {
         let key = digest(token.as_bytes());
         let mut tokens = self.tokens.lock().await;
         let resource = tokens.get_mut(&key)?;
-        if resource.expires_at <= Instant::now() || resource.remaining_requests == 0 {
+        let now = Instant::now();
+        if resource.expires_at <= now || resource.remaining_requests == 0 {
             tokens.remove(&key);
             return None;
         }
-        resource.remaining_requests -= 1;
+        // A live playlist is read again at each target duration. A manifest
+        // token therefore has no request limit, and each read extends its
+        // lifetime. A token that is not read for one lifetime expires.
+        if matches!(resource.kind, HlsResourceKind::Manifest) {
+            resource.expires_at = now + self.config.token_ttl;
+        } else {
+            resource.remaining_requests -= 1;
+        }
         Some(resource.clone())
     }
 
@@ -483,26 +491,40 @@ impl HlsBrokerState {
     }
 }
 
-fn hls_resource_name(raw_uri: &str) -> &str {
+/// Local resource names for upstream extensions that the `FFmpeg` HLS demuxer
+/// accepts. The demuxer rejects a segment URL with another extension, so an
+/// unknown extension gets the transport stream name.
+const HLS_RESOURCE_NAMES: &[(&str, &str)] = &[
+    ("aac", "resource.aac"),
+    ("ac3", "resource.ac3"),
+    ("cmfa", "resource.cmfa"),
+    ("cmfv", "resource.cmfv"),
+    ("eac3", "resource.eac3"),
+    ("ec3", "resource.ec3"),
+    ("fmp4", "resource.fmp4"),
+    ("key", "resource.key"),
+    ("m4a", "resource.m4a"),
+    ("m4s", "resource.m4s"),
+    ("m4v", "resource.m4v"),
+    ("mp3", "resource.mp3"),
+    ("mp4", "resource.mp4"),
+    ("mpegts", "resource.mpegts"),
+    ("ts", "resource.ts"),
+    ("vtt", "resource.vtt"),
+    ("webvtt", "resource.webvtt"),
+];
+
+fn hls_resource_name(raw_uri: &str) -> &'static str {
     let path = raw_uri.split(['?', '#']).next().unwrap_or_default();
-    let extension = std::path::Path::new(path)
+    std::path::Path::new(path)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
-        .filter(|extension| {
-            !extension.is_empty()
-                && extension.len() <= 16
-                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        });
-    match extension {
-        Some(extension) => match extension {
-            "ts" => "resource.ts",
-            "m4s" => "resource.m4s",
-            "mp4" => "resource.mp4",
-            "key" => "resource.key",
-            _ => "resource.bin",
-        },
-        None => "resource.bin",
-    }
+        .and_then(|extension| {
+            HLS_RESOURCE_NAMES
+                .iter()
+                .find(|(known, _)| known.eq_ignore_ascii_case(extension))
+        })
+        .map_or("resource.ts", |(_, name)| name)
 }
 
 impl fmt::Debug for BrokerState {
@@ -523,17 +545,17 @@ async fn proxy_hls_resource(
     let Some(resource) = state.take_token(&token).await else {
         return empty_response(StatusCode::NOT_FOUND);
     };
-    let Ok((headers, bytes)) = fetch_hls_resource(&state, resource.url.clone()).await else {
+    let Ok((final_url, headers, bytes)) = fetch_hls_resource(&state, resource.url.clone()).await
+    else {
         return empty_response(StatusCode::BAD_GATEWAY);
     };
 
     let body = match resource.kind {
-        HlsResourceKind::Manifest => {
-            match rewrite_hls_manifest(&state, &resource.url, &bytes).await {
-                Ok(manifest) => Bytes::from(manifest),
-                Err(()) => return empty_response(StatusCode::BAD_GATEWAY),
-            }
-        }
+        // Resolve relative URIs from the URL after redirects, as a player does.
+        HlsResourceKind::Manifest => match rewrite_hls_manifest(&state, &final_url, &bytes).await {
+            Ok(manifest) => Bytes::from(manifest),
+            Err(()) => return empty_response(StatusCode::BAD_GATEWAY),
+        },
         HlsResourceKind::Binary => bytes,
     };
     let mut response = Response::new(Body::from(body));
@@ -554,7 +576,7 @@ async fn proxy_hls_resource(
 async fn fetch_hls_resource(
     state: &HlsBrokerState,
     url: reqwest::Url,
-) -> Result<(HeaderMap, Bytes), ()> {
+) -> Result<(reqwest::Url, HeaderMap, Bytes), ()> {
     let upstream = state
         .client
         .get(url.clone())
@@ -574,6 +596,8 @@ async fn fetch_hls_resource(
     {
         return Err(());
     }
+    let final_url = upstream.url().clone();
+    validate_hls_url(&final_url)?;
     let headers = upstream.headers().clone();
     let mut stream = upstream.bytes_stream();
     let mut bytes = Vec::new();
@@ -584,7 +608,7 @@ async fn fetch_hls_resource(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((headers, Bytes::from(bytes)))
+    Ok((final_url, headers, Bytes::from(bytes)))
 }
 
 async fn rewrite_hls_manifest(
@@ -684,7 +708,6 @@ fn resolve_hls_uri(
         || value.len() > max_uri_bytes
         || value.contains('\0')
         || value.starts_with("//")
-        || contains_traversal(value)
     {
         return Err(());
     }
@@ -698,17 +721,6 @@ fn validate_hls_url(url: &reqwest::Url) -> Result<(), ()> {
         return Err(());
     }
     Ok(())
-}
-
-fn contains_traversal(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
-        return true;
-    }
-    value
-        .split(['/', '\\'])
-        .map(str::to_ascii_lowercase)
-        .any(|segment| matches!(segment.as_str(), ".." | "%2e%2e" | ".%2e" | "%2e."))
 }
 
 fn is_manifest_url(url: &reqwest::Url) -> bool {
@@ -1431,7 +1443,6 @@ mod tests {
             let body = match path.as_str() {
                 "valid.m3u8" => "#EXTM3U\n#EXTINF:2,Valid\nsegment.ts\n",
                 "malformed.m3u8" => "not-a-manifest\n",
-                "traversal.m3u8" => "#EXTM3U\n../segment.ts\n",
                 "scheme.m3u8" => "#EXTM3U\nfile:///secret.ts\n",
                 "large.m3u8" => "#EXTM3U\n012345678901234567890123456789\n",
                 _ => "segment",
@@ -1471,12 +1482,7 @@ mod tests {
         );
         broker.shutdown().await.unwrap();
 
-        for path in [
-            "malformed.m3u8",
-            "traversal.m3u8",
-            "scheme.m3u8",
-            "large.m3u8",
-        ] {
+        for path in ["malformed.m3u8", "scheme.m3u8", "large.m3u8"] {
             let broker = CredentialBroker::start_hls(
                 client.clone(),
                 CredentialBrokerEndpoint::new(format!("http://{address}/{path}")),
@@ -1501,10 +1507,112 @@ mod tests {
         .await
         .unwrap();
         let input_url = broker.input_source().broker_url().as_str().to_owned();
+        // A live player reads the same playlist again and again. The
+        // request limit applies only to segments.
+        let mut manifest = String::new();
+        for _ in 0..3 {
+            let response = client.get(&input_url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            manifest = response.text().await.unwrap();
+        }
+        let segment_url = hls_urls(&manifest).pop().expect("segment URL");
         assert_eq!(
-            client.get(&input_url).send().await.unwrap().status(),
+            client.get(&segment_url).send().await.unwrap().status(),
             StatusCode::OK
         );
+        assert_eq!(
+            client.get(&segment_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        broker.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn hls_resource_names_keep_demuxer_extensions() {
+        assert_eq!(hls_resource_name("segment.ts?token=1"), "resource.ts");
+        assert_eq!(hls_resource_name("captions/part_1.VTT"), "resource.vtt");
+        assert_eq!(hls_resource_name("audio.aac#t=1"), "resource.aac");
+        assert_eq!(hls_resource_name("init.mp4"), "resource.mp4");
+        assert_eq!(hls_resource_name("key.key"), "resource.key");
+        assert_eq!(hls_resource_name("segment.php"), "resource.ts");
+        assert_eq!(hls_resource_name("segment"), "resource.ts");
+    }
+
+    #[tokio::test]
+    async fn hls_broker_keeps_a_read_manifest_alive_and_follows_redirects() {
+        use axum::{
+            Router, body::Body, extract::Path, http::header::LOCATION, response::Response,
+            routing::get,
+        };
+
+        async fn upstream(Path(path): Path<String>) -> Response {
+            match path.as_str() {
+                "start.m3u8" => {
+                    let mut response = Response::new(Body::empty());
+                    *response.status_mut() = StatusCode::FOUND;
+                    response
+                        .headers_mut()
+                        .insert(LOCATION, HeaderValue::from_static("/cdn/live/index.m3u8"));
+                    response
+                }
+                "cdn/live/index.m3u8" => Response::new(Body::from(
+                    "#EXTM3U\n#EXTINF:2,\n../segment.ts\n#EXTINF:2,\nsegment.ts\n",
+                )),
+                "cdn/segment.ts" => Response::new(Body::from("parent-segment")),
+                "cdn/live/segment.ts" => Response::new(Body::from("redirected-segment")),
+                _ => {
+                    let mut response = Response::new(Body::empty());
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                    response
+                }
+            }
+        }
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/{*path}", get(upstream)))
+                .await
+                .unwrap();
+        });
+        let client = Client::new();
+        let ttl = Duration::from_millis(200);
+        let broker = CredentialBroker::start_hls(
+            client.clone(),
+            CredentialBrokerEndpoint::new(format!("http://{address}/start.m3u8")),
+            HlsBrokerConfig::new(ttl, 1, 1_024, 256, 64).unwrap(),
+        )
+        .await
+        .unwrap();
+        let input_url = broker.input_source().broker_url().as_str().to_owned();
+
+        // Each read extends the lifetime, so reads that together last longer
+        // than one lifetime still succeed.
+        let mut manifest = String::new();
+        for _ in 0..4 {
+            let response = client.get(&input_url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            manifest = response.text().await.unwrap();
+            tokio::time::sleep(ttl / 2).await;
+        }
+        // Segment paths resolve from the URL after the redirect. A `../`
+        // path resolves as it does in a player.
+        let segment_urls = hls_urls(&manifest);
+        assert_eq!(segment_urls.len(), 2);
+        for (url, expected) in segment_urls
+            .iter()
+            .zip(["parent-segment", "redirected-segment"])
+        {
+            let response = client.get(url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), expected);
+        }
+
+        // A manifest that nobody reads for one lifetime expires.
+        tokio::time::sleep(ttl + Duration::from_millis(50)).await;
         assert_eq!(
             client.get(&input_url).send().await.unwrap().status(),
             StatusCode::NOT_FOUND
