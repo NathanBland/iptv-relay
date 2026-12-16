@@ -1421,6 +1421,9 @@ async fn supervise_process_input(
     let mut forwarder: Option<StagedForwarder> = None;
     let mut output = ProcessOutputWatch::new(process.snapshot().next_sequence);
     let mut stalled = false;
+    // The number of groups that ended before the session had media, with no
+    // recorded failure.
+    let mut silent_moves = 0_usize;
     let mut output_check = tokio::time::interval(PROCESS_STALL_CHECK_INTERVAL);
     output_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1462,7 +1465,18 @@ async fn supervise_process_input(
             Ok(ProcessExit::Completed { success: true, .. }) => SessionFailureKind::UpstreamEnded,
             _ => SessionFailureKind::UpstreamRead,
         };
-        context.diagnostics.record_failure(failure);
+        let did_not_play = stalled || started.elapsed() < PROCESS_QUICK_EXIT_RUNTIME;
+        // A viewer that waits for its first media stops at the first recorded
+        // failure, and a new session starts again on the first group. Before
+        // the session has media, try each other group before the failure.
+        let silent_move = did_not_play
+            && context.ring.snapshot().next_sequence == 0
+            && silent_moves + 1 < context.groups.len();
+        if silent_move {
+            silent_moves += 1;
+        } else {
+            context.diagnostics.record_failure(failure);
+        }
         warn!(
             provider_pool_id = %context.diagnostics.key().provider_pool_id,
             source_id = %context.diagnostics.key().source_id,
@@ -1476,7 +1490,7 @@ async fn supervise_process_input(
         if started.elapsed() >= context.recovery.max_window() {
             window_deadline = None;
         }
-        if stalled || started.elapsed() < PROCESS_QUICK_EXIT_RUNTIME {
+        if did_not_play {
             quick_exits = quick_exits.saturating_add(1);
             // A process starts before it connects to the provider, so a
             // quick exit or a stall is the sign of a stream that does not
@@ -1486,9 +1500,14 @@ async fn supervise_process_input(
             quick_exits = 0;
         }
         let restart_delay = quick_exit_restart_delay(quick_exits);
-        let Some(restarted) =
-            restart_process_input(&context, &mut window_deadline, &mut shutdown, restart_delay)
-                .await
+        let Some(restarted) = restart_process_input(
+            &context,
+            &mut window_deadline,
+            &mut shutdown,
+            restart_delay,
+            !silent_move,
+        )
+        .await
         else {
             break;
         };
@@ -1620,6 +1639,7 @@ async fn restart_process_input(
     window_deadline: &mut Option<Instant>,
     shutdown: &mut oneshot::Receiver<()>,
     restart_delay: Duration,
+    keepalive: bool,
 ) -> Option<RestartedProcessInput> {
     let ring = &context.ring;
     let diagnostics = &context.diagnostics;
@@ -1650,14 +1670,18 @@ async fn restart_process_input(
     // Viewers first play the media that the ring still holds. Null packets
     // keep their connections open after that. The new generation starts only
     // when every viewer has read the old one, so no buffered media is lost.
+    // Before the first media, a viewer waits for media and not for null
+    // packets. A move without a recorded failure therefore sends no keepalive.
     let drain = ring.snapshot();
-    let mut keepalive = RecoveryKeepalive::start(
-        ring.clone(),
-        Arc::clone(diagnostics),
-        drain.generation,
-        drain.next_sequence,
-        context.recovery.keepalive_interval(),
-    );
+    let mut keepalive = keepalive.then(|| {
+        RecoveryKeepalive::start(
+            ring.clone(),
+            Arc::clone(diagnostics),
+            drain.generation,
+            drain.next_sequence,
+            context.recovery.keepalive_interval(),
+        )
+    });
     diagnostics.set_state(SessionState::Recovering);
     let drain_started = Instant::now();
 
@@ -1731,8 +1755,10 @@ async fn restart_process_input(
             "media session viewers played buffered media while the new process started"
         );
     }
-    push_final_keepalive_null(ring, diagnostics);
-    keepalive.stop().await;
+    if let Some(keepalive) = keepalive.as_mut() {
+        push_final_keepalive_null(ring, diagnostics);
+        keepalive.stop().await;
+    }
     if diagnostics.is_stopping() || ring.snapshot().closed.is_some() || !diagnostics.has_viewers() {
         staging.close(RingCloseReason::Shutdown);
         let _ = process.shutdown().await;
@@ -6643,6 +6669,13 @@ mod tests {
                     && snapshot.ring.next_sequence > 0
                     && snapshot.ring.closed.is_none()
                 {
+                    // The silent pool A records no failure. The short HLS
+                    // playlist of pool B can end, which is the only failure.
+                    assert_ne!(
+                        snapshot.first_failure,
+                        Some(SessionFailureKind::UpstreamRead),
+                        "a move before the first media must not record a failure"
+                    );
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

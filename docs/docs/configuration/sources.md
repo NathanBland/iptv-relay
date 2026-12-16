@@ -61,6 +61,8 @@ A process adapter session can move to another provider stream when its input sto
 
 A process starts before it connects to the provider. Thus a startup failure of a process adapter shows as a quick stop, and recovery moves to the next stream.
 
+Before a session sends its first media, a stop of one stream is not a session failure. The relay tries each other pool and format first. A viewer that waits for its first media thus stays on the same session. The relay records a failure only when the last stream also stops.
+
 The **Sessions** page shows the active provider pool. When a session moves to another pool, the page shows **Now on** and the new pool.
 
 ## Add a source with the API
