@@ -2530,9 +2530,10 @@ impl CatalogRepository {
     /// A connection pool overrides an account cap. The plan holds the streams
     /// of the channel and then the streams of each applied or manual linked
     /// channel. A linked channel can be disabled. Candidate order puts dead
-    /// streams last. Then it prefers the channel's own streams, then the link
-    /// position, then a healthy stream, then the stored quality rank, then the
-    /// manual priority. A stream appears only one time.
+    /// streams last. Then it prefers the lower provider playback priority,
+    /// then the channel's own streams, then the link position, then a healthy
+    /// stream, then the stored quality rank, then the manual priority. A
+    /// stream appears only one time.
     ///
     /// # Errors
     ///
@@ -2591,6 +2592,7 @@ impl CatalogRepository {
               AND ss.status = 'active'
             ORDER BY
                 ps.health_status = 'dead',
+                pa.playback_priority,
                 members.link_order,
                 CASE ps.health_status
                     WHEN 'alive' THEN 0

@@ -39,7 +39,7 @@ When a viewer opens a channel, the playback plan contains these streams:
 1. The streams of the channel.
 2. The streams of each linked channel, in link position order.
 
-The relay puts dead streams last. A stream appears in the plan only one time.
+The relay puts dead streams last. A lower provider playback priority comes before the link position. Refer to [playback priority](sources.md#playback-priority). A stream appears in the plan only one time.
 
 A linked channel can be disabled. Its streams stay in the plan as fallbacks. A disabled channel does not appear in the lineup. The channel that the viewer opens keeps its own EPG mapping.
 

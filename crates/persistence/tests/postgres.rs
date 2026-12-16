@@ -2920,6 +2920,39 @@ async fn playback_plan_appends_streams_of_linked_channels() {
     assert_eq!(plan.candidates[1].provider_pool_id, provider_b);
     assert!(!order.contains(&review_streams[0]));
 
+    // A lower provider playback priority plays first. Dead streams stay last.
+    sqlx::query("UPDATE provider_accounts SET playback_priority = 10 WHERE id = $1")
+        .bind(provider_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let plan = catalog
+        .channel_playback_plan(primary)
+        .await
+        .unwrap()
+        .expect("playback plan");
+    let order: Vec<_> = plan
+        .candidates
+        .iter()
+        .map(|candidate| candidate.provider_stream_id)
+        .collect();
+    assert_eq!(
+        order,
+        vec![linked_streams[0], primary_streams[1], primary_streams[0]]
+    );
+    assert!(
+        sqlx::query("UPDATE provider_accounts SET playback_priority = 1001 WHERE id = $1")
+            .bind(provider_b)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE provider_accounts SET playback_priority = 100 WHERE id = $1")
+        .bind(provider_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // A disabled channel has no playback plan, even with links.
     assert!(
         catalog
@@ -4887,10 +4920,23 @@ async fn source_configuration_and_job_management_work() {
                 max_connections: Some(4),
                 timezone: Some("America/Denver".to_owned()),
                 enabled: Some(true),
+                playback_priority: Some(25),
             },
         )
         .await
         .unwrap();
+    assert!(matches!(
+        sources
+            .update_source(
+                provider.source.id,
+                &SourceUpdate {
+                    playback_priority: Some(1001),
+                    ..SourceUpdate::default()
+                },
+            )
+            .await,
+        Err(PersistenceError::InvalidSource(_))
+    ));
     sources
         .update_source(
             guide.source.id,
@@ -4945,6 +4991,7 @@ async fn source_configuration_and_job_management_work() {
         .find(|source| source.id == provider.source.id)
         .unwrap();
     assert_eq!(listed_provider.max_connections, 4);
+    assert_eq!(listed_provider.playback_priority, 25);
     assert_eq!(listed_provider.timezone, "America/Denver");
     assert!(listed_provider.enabled);
 

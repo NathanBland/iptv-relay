@@ -463,6 +463,8 @@ struct UpdateSourceRequest {
     timezone: Option<String>,
     enabled: Option<bool>,
     alternative_base_urls: Option<Vec<String>>,
+    /// Provider playback priority, 0 to 1000. A lower value plays first.
+    playback_priority: Option<i32>,
 }
 
 #[derive(Clone, Debug, Serialize, ToSchema)]
@@ -483,6 +485,7 @@ struct SourceResponse {
     cb_consecutive_failures: i32,
     cb_opened_at: Option<Timestamp>,
     alternative_base_urls: Vec<String>,
+    playback_priority: i32,
 }
 
 impl From<&SourceSummary> for SourceResponse {
@@ -503,6 +506,7 @@ impl From<&SourceSummary> for SourceResponse {
             cb_consecutive_failures: source.cb_consecutive_failures,
             cb_opened_at: source.cb_opened_at,
             alternative_base_urls: source.alternative_base_urls.clone(),
+            playback_priority: source.playback_priority,
         }
     }
 }
@@ -4127,7 +4131,7 @@ async fn update_source(
             StatusCode::BAD_REQUEST,
             "invalid-source-update-request",
             "Invalid source update request",
-            "send a JSON object with optional maxConnections, timezone, or enabled fields",
+            "send a JSON object with optional maxConnections, timezone, enabled, alternativeBaseUrls, or playbackPriority fields",
         )
         .response();
     };
@@ -4139,6 +4143,17 @@ async fn update_source(
             "invalid-max-connections",
             "Invalid max connections",
             "max connections must be one or greater",
+        )
+        .response();
+    }
+    if let Some(priority) = request.playback_priority
+        && !(0..=1000).contains(&priority)
+    {
+        return ProblemDetails::new(
+            StatusCode::BAD_REQUEST,
+            "invalid-playback-priority",
+            "Invalid playback priority",
+            "playback priority must be from 0 to 1000",
         )
         .response();
     }
@@ -4159,6 +4174,7 @@ async fn update_source(
         timezone: request.timezone,
         enabled: request.enabled,
         alternative_base_urls: request.alternative_base_urls.clone(),
+        playback_priority: request.playback_priority,
     };
     match repository.update_source(source_id, &update).await {
         Ok(()) => {
@@ -15722,6 +15738,7 @@ mod tests {
             enabled: true,
             cb_consecutive_failures: 0,
             cb_opened_at: None,
+            playback_priority: 100,
         });
         assert_serializes(JobResponse {
             id: id.clone(),
@@ -16862,6 +16879,7 @@ mod time_wire_format_tests {
             cb_consecutive_failures: 0,
             cb_opened_at: None,
             alternative_base_urls: Vec::new(),
+            playback_priority: 100,
         };
         assert_eq!(
             serde_json::to_string(&response).unwrap(),
@@ -16870,7 +16888,7 @@ mod time_wire_format_tests {
                 r#""lastSync":"2026-11-01T06:30:00.123456789Z","endpoint":"https://provider.test","#,
                 r#""refreshIntervalSeconds":3600,"lastRefreshedAt":"2026-11-01T06:30:00.500Z","#,
                 r#""maxConnections":1,"timezone":"America/New_York","enabled":true,"#,
-                r#""cbConsecutiveFailures":0,"cbOpenedAt":null,"alternativeBaseUrls":[]}"#
+                r#""cbConsecutiveFailures":0,"cbOpenedAt":null,"alternativeBaseUrls":[],"playbackPriority":100}"#
             )
         );
     }
