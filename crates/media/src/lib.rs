@@ -59,15 +59,23 @@ pub use slate::{
     SpliceMuxer, StartFailure, open_with_slates,
 };
 
+/// The longest wait for a TCP or TLS connection to a provider host.
+///
+/// A host that drops packets does not refuse the connection. This limit stops
+/// one connection attempt from using all of the startup time.
+pub const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Returns the HTTP client for provider media requests.
 ///
 /// The client sends the provider User-Agent from
 /// [`iptv_domain::provider_user_agent`]. Some providers refuse stream
-/// requests without a player User-Agent.
+/// requests without a player User-Agent. Each connection attempt stops after
+/// [`PROVIDER_CONNECT_TIMEOUT`].
 #[must_use]
 pub fn provider_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(iptv_domain::provider_user_agent())
+        .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
         .build()
         .unwrap_or_else(|_error| {
             tracing::warn!(

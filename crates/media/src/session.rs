@@ -35,6 +35,11 @@ use crate::{
 };
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest wait for one provider URL when another URL can still be tried.
+///
+/// A provider that drops packets does not refuse a connection. Without this
+/// limit, one URL can use all of the startup time, and no alternate gets a try.
+pub const DEFAULT_URL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_VIEWER_BATCH_PACKETS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const MAX_PRIMING_PACKETS: usize = 16_384;
@@ -192,6 +197,7 @@ pub struct HttpTsSourceSpec {
     process_input_format: BrokeredInputFormat,
     ring: MpegTsRingConfig,
     startup_timeout: Duration,
+    url_attempt_timeout: Duration,
     read_timeout: Duration,
     viewer_batch_packets: NonZeroUsize,
     viewer_delay: Duration,
@@ -210,6 +216,7 @@ impl fmt::Debug for HttpTsSourceSpec {
             .field("process_input_format", &self.process_input_format)
             .field("ring", &self.ring)
             .field("startup_timeout", &self.startup_timeout)
+            .field("url_attempt_timeout", &self.url_attempt_timeout)
             .field("read_timeout", &self.read_timeout)
             .field("viewer_batch_packets", &self.viewer_batch_packets)
             .field("viewer_delay", &self.viewer_delay)
@@ -228,6 +235,7 @@ impl HttpTsSourceSpec {
             process_input_format: BrokeredInputFormat::DirectMpegTs,
             ring,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            url_attempt_timeout: DEFAULT_URL_ATTEMPT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
             viewer_batch_packets: DEFAULT_VIEWER_BATCH_PACKETS,
             viewer_delay: Duration::ZERO,
@@ -276,6 +284,13 @@ impl HttpTsSourceSpec {
         self.startup_timeout = timeout;
     }
 
+    /// Sets the longest wait for one provider URL when another URL remains.
+    ///
+    /// The last URL can use the remainder of the startup time.
+    pub fn set_url_attempt_timeout(&mut self, timeout: Duration) {
+        self.url_attempt_timeout = timeout;
+    }
+
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read_timeout = timeout;
     }
@@ -315,6 +330,7 @@ impl PartialEq for HttpTsSourceSpec {
             && self.process_input_format == other.process_input_format
             && self.ring == other.ring
             && self.startup_timeout == other.startup_timeout
+            && self.url_attempt_timeout == other.url_attempt_timeout
             && self.read_timeout == other.read_timeout
             && self.viewer_batch_packets == other.viewer_batch_packets
             && self.viewer_delay == other.viewer_delay
@@ -842,6 +858,7 @@ async fn start_native_http_ts_session(
         diagnostics: Arc::clone(&diagnostics),
         recovery: source.recovery,
         startup_timeout: source.startup_timeout,
+        url_attempt_timeout: source.url_attempt_timeout,
         read_timeout: source.read_timeout,
     };
     let task = tokio::spawn(pump_http_ts(response, ring.clone(), lease, pump_config));
@@ -870,6 +887,7 @@ async fn start_process_http_ts_session(
     let primary = &source.endpoints[0];
     let mut endpoint = crate::CredentialBrokerEndpoint::new(Arc::clone(&primary.url));
     *endpoint.headers_mut() = primary.headers.clone();
+    endpoint.set_attempt_timeout(source.url_attempt_timeout);
     for index in same_pool_endpoint_indexes(&source).into_iter().skip(1) {
         let alternate = &source.endpoints[index];
         endpoint.add_alternate(Arc::clone(&alternate.url), alternate.headers.clone());
@@ -1483,11 +1501,16 @@ async fn open_native_startup_response(
     source: &HttpTsSourceSpec,
 ) -> Result<(Response, usize), SessionStartError> {
     let indexes = same_pool_endpoint_indexes(source);
+    let deadline = Instant::now() + source.startup_timeout;
     let mut last_error = SessionStartError::StartupTimeout;
     for (attempt, &index) in indexes.iter().enumerate() {
+        if Instant::now() >= deadline {
+            break;
+        }
         let endpoint = &source.endpoints[index];
-        let result = tokio::time::timeout(
-            source.startup_timeout,
+        let is_last = attempt + 1 == indexes.len();
+        let result = tokio::time::timeout_at(
+            url_attempt_deadline(deadline, source.url_attempt_timeout, is_last),
             client
                 .get(endpoint.url.as_ref())
                 .headers(endpoint.headers.clone())
@@ -1528,6 +1551,19 @@ async fn open_native_startup_response(
     Err(last_error)
 }
 
+/// Returns the deadline for one provider URL attempt.
+///
+/// The last URL can use all of the remaining time. Each other URL gets at most
+/// `attempt_timeout`, so that a URL that does not answer cannot stop the
+/// alternates.
+fn url_attempt_deadline(deadline: Instant, attempt_timeout: Duration, is_last: bool) -> Instant {
+    if is_last {
+        deadline
+    } else {
+        deadline.min(Instant::now() + attempt_timeout)
+    }
+}
+
 fn sanitize_reqwest_error(error: reqwest::Error) -> SessionStartError {
     SessionStartError::Http {
         message: error.without_url().to_string().into(),
@@ -1550,6 +1586,7 @@ async fn pump_http_ts(
         diagnostics,
         recovery,
         startup_timeout,
+        url_attempt_timeout,
         read_timeout,
     } = config;
     let mut resources = PumpResources {
@@ -1638,6 +1675,7 @@ async fn pump_http_ts(
                 diagnostics: &diagnostics,
                 recovery,
                 startup_timeout,
+                url_attempt_timeout,
             },
             current_endpoint,
             resources.lease.pool_id(),
@@ -1686,6 +1724,7 @@ struct HttpPumpConfig {
     diagnostics: Arc<SessionDiagnostics>,
     recovery: RecoveryPolicy,
     startup_timeout: Duration,
+    url_attempt_timeout: Duration,
     read_timeout: Duration,
 }
 
@@ -1706,6 +1745,7 @@ struct RecoveryContext<'a> {
     diagnostics: &'a Arc<SessionDiagnostics>,
     recovery: RecoveryPolicy,
     startup_timeout: Duration,
+    url_attempt_timeout: Duration,
 }
 
 fn acquire_recovery_lease(
@@ -1746,6 +1786,7 @@ async fn recover_session(
         diagnostics,
         recovery,
         startup_timeout,
+        url_attempt_timeout,
     } = context;
     if recovery.max_window().is_zero() {
         return None;
@@ -1808,7 +1849,12 @@ async fn recover_session(
             continue;
         };
 
-        let request_deadline = deadline.min(Instant::now() + startup_timeout);
+        let request_timeout = if endpoints.len() > 1 {
+            startup_timeout.min(url_attempt_timeout)
+        } else {
+            startup_timeout
+        };
+        let request_deadline = deadline.min(Instant::now() + request_timeout);
         let response = tokio::time::timeout_at(
             request_deadline,
             client
@@ -3082,6 +3128,7 @@ mod tests {
                     diagnostics: &diagnostics,
                     recovery: RecoveryPolicy::disabled(),
                     startup_timeout: Duration::from_millis(10),
+                    url_attempt_timeout: Duration::from_millis(10),
                 },
                 0,
                 "provider",
@@ -3110,6 +3157,7 @@ mod tests {
                 diagnostics: &diagnostics,
                 recovery: RecoveryPolicy::default(),
                 startup_timeout: Duration::from_millis(10),
+                url_attempt_timeout: Duration::from_millis(10),
             },
             0,
             "provider",
@@ -3158,6 +3206,7 @@ mod tests {
             diagnostics: Arc::clone(&diagnostics),
             recovery: RecoveryPolicy::disabled(),
             startup_timeout: Duration::from_millis(10),
+            url_attempt_timeout: Duration::from_millis(10),
             read_timeout: Duration::from_millis(10),
         };
 
@@ -4211,6 +4260,81 @@ mod tests {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(other_pool_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Starts a server that accepts each connection but never answers.
+    async fn black_hole_upstream() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        format!("http://{address}/live")
+    }
+
+    #[tokio::test]
+    async fn native_startup_reaches_an_alternate_when_the_primary_never_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let alternate = startup_status_upstream(reqwest::StatusCode::OK, Arc::clone(&hits)).await;
+        let mut source = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "startup-black-hole", 1),
+            black_hole_upstream().await,
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        source.add_alternate(HttpTsEndpoint::new(alternate));
+        source.set_startup_timeout(Duration::from_secs(10));
+        source.set_url_attempt_timeout(Duration::from_millis(100));
+
+        let started = Instant::now();
+        let (response, index) = open_native_startup_response(&Client::new(), &source)
+            .await
+            .unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn native_startup_stops_at_the_startup_limit_when_every_url_never_answers() {
+        let mut source = native_ts_source(
+            HttpTsSessionKey::new("pool-a", "startup-all-black-hole", 1),
+            black_hole_upstream().await,
+            MpegTsRingConfig::new(32, 32).unwrap(),
+        );
+        for _ in 0..3 {
+            source.add_alternate(HttpTsEndpoint::new(black_hole_upstream().await));
+        }
+        source.set_startup_timeout(Duration::from_millis(250));
+        source.set_url_attempt_timeout(Duration::from_millis(100));
+
+        let started = Instant::now();
+        let error = open_native_startup_response(&Client::new(), &source)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SessionStartError::StartupTimeout));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(240), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn the_last_url_attempt_uses_the_remaining_startup_time() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            url_attempt_deadline(deadline, Duration::from_secs(1), true),
+            deadline
+        );
+        assert!(url_attempt_deadline(deadline, Duration::from_secs(1), false) < deadline);
+        let near = Instant::now() + Duration::from_millis(10);
+        assert_eq!(
+            url_attempt_deadline(near, Duration::from_secs(5), false),
+            near
+        );
     }
 
     #[tokio::test]

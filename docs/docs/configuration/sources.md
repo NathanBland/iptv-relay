@@ -25,6 +25,16 @@ The relay uses an alternate URL only when its format agrees with the primary URL
 
 The relay does not apply `#EXTVLCOPT` header directives from an M3U playlist. If a stream requires a referrer or a special User-Agent, playback can fail.
 
+## URL attempt limits
+
+The relay tries the alternate URLs of a stream in order when the first URL fails. These limits apply to each attempt:
+
+- A connection to a provider host stops after 5 seconds.
+- A URL attempt stops after 5 seconds when another URL remains.
+- The last URL can use the remainder of the startup time.
+
+A provider host that drops packets does not refuse the connection. These limits let the relay try the alternate URLs before the startup time ends.
+
 ## Add a source with the API
 
 Create an M3U source:
