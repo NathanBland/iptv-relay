@@ -26,6 +26,10 @@ use serde::Serialize;
 use tokio::{io::AsyncReadExt, net::TcpListener, process::Command, signal};
 
 const CHANNEL_COUNT: usize = 3;
+/// The duration of one HLS segment, in seconds.
+const HLS_SEGMENT_SECONDS: u64 = 2;
+/// The number of segments in each live HLS playlist.
+const HLS_WINDOW_SEGMENTS: u64 = 3;
 
 #[derive(Debug)]
 struct Counters {
@@ -84,6 +88,8 @@ impl Drop for ConnectionGuard {
 struct AppState {
     counters: Arc<Counters>,
     base_url: Arc<str>,
+    /// True when the playlist lists HLS streams in place of MPEG-TS streams.
+    hls: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -111,12 +117,14 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| format!("http://{bind}"))
             .trim_end_matches('/')
             .into(),
+        hls: parse_stream_format(env::var("FAKE_PROVIDER_FORMAT").ok().as_deref())?,
     };
     let app = Router::new()
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .route("/playlist.m3u", get(playlist))
         .route("/xmltv.xml", get(xmltv))
         .route("/stream/{*channel_path}", get(stream))
+        .route("/hls/{channel}/{file}", get(hls))
         .route("/metrics.json", get(metrics))
         .route("/reset", post(reset))
         .with_state(state);
@@ -130,17 +138,160 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Returns true for the `hls` stream format and false for `ts` or no value.
+fn parse_stream_format(value: Option<&str>) -> Result<bool> {
+    match value.map(str::trim) {
+        None | Some("" | "ts") => Ok(false),
+        Some("hls") => Ok(true),
+        Some(other) => anyhow::bail!("FAKE_PROVIDER_FORMAT must be ts or hls, not {other}"),
+    }
+}
+
 async fn playlist(State(state): State<AppState>) -> Response {
-    let mut body = format!("#EXTM3U x-tvg-url=\"{}/xmltv.xml\"\n", state.base_url);
+    typed_body(
+        "application/vnd.apple.mpegurl",
+        playlist_body(&state.base_url, state.hls),
+    )
+}
+
+fn playlist_body(base_url: &str, hls: bool) -> String {
+    let mut body = format!("#EXTM3U x-tvg-url=\"{base_url}/xmltv.xml\"\n");
     for channel in 1..=CHANNEL_COUNT {
+        let stream_url = if hls {
+            format!("{base_url}/hls/{channel}/index.m3u8")
+        } else {
+            format!("{base_url}/stream/{channel}.ts")
+        };
         write!(
             &mut body,
-            "#EXTINF:-1 tvg-id=\"fake.{channel}\" tvg-name=\"Test Channel {channel}\" group-title=\"Acceptance\",Test Channel {channel}\n{}/stream/{channel}.ts\n",
-            state.base_url
+            "#EXTINF:-1 tvg-id=\"fake.{channel}\" tvg-name=\"Test Channel {channel}\" group-title=\"Acceptance\",Test Channel {channel}\n{stream_url}\n",
         )
         .expect("writing to a String cannot fail");
     }
-    typed_body("application/vnd.apple.mpegurl", body)
+    body
+}
+
+/// Returns a live HLS media playlist that ends at segment `current`.
+fn hls_media_playlist(current: u64) -> String {
+    let first = current.saturating_sub(HLS_WINDOW_SEGMENTS - 1);
+    let mut body = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{HLS_SEGMENT_SECONDS}\n#EXT-X-MEDIA-SEQUENCE:{first}\n"
+    );
+    for sequence in first..=current {
+        write!(
+            &mut body,
+            "#EXTINF:{HLS_SEGMENT_SECONDS}.0,\n{sequence}.ts\n"
+        )
+        .expect("writing to a String cannot fail");
+    }
+    body
+}
+
+/// Serves a live HLS playlist and its segments.
+///
+/// Each segment is a new `FFmpeg` encode with the timestamps of its place in
+/// the live stream. The provider does not count HLS requests against its
+/// connection limit, because each request is short.
+async fn hls(
+    State(state): State<AppState>,
+    Path((channel, file)): Path<(usize, String)>,
+) -> Response {
+    if !(1..=CHANNEL_COUNT).contains(&channel) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if file == "index.m3u8" {
+        state.counters.opens[channel - 1].fetch_add(1, Ordering::SeqCst);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        return typed_body(
+            "application/vnd.apple.mpegurl",
+            hls_media_playlist(now / HLS_SEGMENT_SECONDS),
+        );
+    }
+    let Some(sequence) = file
+        .strip_suffix(".ts")
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // MPEG-TS timestamps wrap after about 26 hours, so the offset wraps
+    // each day.
+    let offset = (sequence.saturating_mul(HLS_SEGMENT_SECONDS) % 86_400).to_string();
+    let duration = HLS_SEGMENT_SECONDS.to_string();
+    let (video_source, audio_source) = lavfi_sources(channel);
+    let service_id = channel.to_string();
+    let Ok(output) = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &video_source,
+            "-f",
+            "lavfi",
+            "-i",
+            &audio_source,
+            "-t",
+            &duration,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "mpeg2video",
+            "-b:v",
+            "1200k",
+            "-g",
+            "30",
+            "-c:a",
+            "mp2",
+            "-b:a",
+            "128k",
+            "-output_ts_offset",
+            &offset,
+            "-mpegts_service_id",
+            &service_id,
+            // Each segment is a new encode. The flag marks the counter
+            // restart, so a reader does not report corrupt packets.
+            "-mpegts_flags",
+            "+initial_discontinuity",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if !output.status.success() || output.stdout.is_empty() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let mut response = Response::new(Body::from(output.stdout));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+    response
+}
+
+/// Returns the `FFmpeg` lavfi video and audio sources of a channel.
+fn lavfi_sources(channel: usize) -> (String, String) {
+    let frequency = 300 + channel * 220;
+    let color = match channel {
+        1 => "red",
+        2 => "green",
+        _ => "blue",
+    };
+    (
+        format!("color=c={color}:size=640x360:rate=30"),
+        format!("sine=frequency={frequency}:sample_rate=48000"),
+    )
 }
 
 async fn xmltv() -> Response {
@@ -181,14 +332,7 @@ async fn stream(State(state): State<AppState>, Path(channel_path): Path<String>)
         return response;
     };
 
-    let frequency = 300 + channel * 220;
-    let color = match channel {
-        1 => "red",
-        2 => "green",
-        _ => "blue",
-    };
-    let video_source = format!("color=c={color}:size=640x360:rate=30");
-    let audio_source = format!("sine=frequency={frequency}:sample_rate=48000");
+    let (video_source, audio_source) = lavfi_sources(channel);
     let service_id = channel.to_string();
     let Ok(mut child) = Command::new("ffmpeg")
         .args([
@@ -312,6 +456,35 @@ mod tests {
         drop(first);
         assert!(counters.reserve(2).is_some());
         drop(second);
+    }
+
+    #[test]
+    fn playlist_lists_the_selected_stream_format() {
+        let ts = playlist_body("http://provider.test", false);
+        assert!(ts.contains("http://provider.test/stream/1.ts"));
+        assert!(!ts.contains(".m3u8"));
+        let hls = playlist_body("http://provider.test", true);
+        assert!(hls.contains("http://provider.test/hls/3/index.m3u8"));
+        assert!(hls.contains("tvg-id=\"fake.2\""));
+        assert!(!hls.contains("/stream/"));
+    }
+
+    #[test]
+    fn stream_format_accepts_only_ts_and_hls() {
+        assert!(!parse_stream_format(None).unwrap());
+        assert!(!parse_stream_format(Some("ts")).unwrap());
+        assert!(parse_stream_format(Some("hls")).unwrap());
+        assert!(parse_stream_format(Some("dash")).is_err());
+    }
+
+    #[test]
+    fn live_hls_playlist_slides_a_window_of_segments() {
+        let playlist = hls_media_playlist(10);
+        assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:8\n"));
+        assert!(playlist.contains("8.ts\n#EXTINF:2.0,\n9.ts\n#EXTINF:2.0,\n10.ts\n"));
+        assert!(playlist.contains("10.ts"));
+        assert!(!playlist.contains("ENDLIST"));
+        assert!(hls_media_playlist(0).contains("#EXT-X-MEDIA-SEQUENCE:0\n"));
     }
 
     #[test]

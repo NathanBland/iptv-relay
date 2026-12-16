@@ -42,6 +42,9 @@ The Compose file defines a `test` profile with extra services:
 | `fault-acceptance` | Fault-injection acceptance test. |
 | `live-acceptance` | Live-provider acceptance test. |
 | `jellyfin-acceptance` | Deterministic Jellyfin-output acceptance test. |
+| `fake-provider-a` | Test MPEG-TS provider. Its streams go through `toxiproxy`. |
+| `fake-provider-b` | Test HLS provider with the same channels as `fake-provider-a`. |
+| `failover-acceptance` | Cross-provider failover acceptance test. |
 
 The real-provider Jellyfin gate runs from the host with `make live-jellyfin-acceptance`.
 It uses a disposable Jellyfin server and reads `.env.live` and `.env.xtreme` without changing either file.

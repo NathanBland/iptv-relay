@@ -123,7 +123,7 @@ services:
     profiles: ["test"]
     expose:
       - "8474"
-      - "8666-8668"
+      - "8666-8669"
 
   media-acceptance:
     image: iptv-gateway-core:local
@@ -209,6 +209,74 @@ services:
         condition: service_healthy
       worker:
         condition: service_healthy
+    restart: "no"
+
+  # Provider A sends MPEG-TS. Its playlist sends stream requests through
+  # toxiproxy, so the failover runner can black-hole the provider.
+  fake-provider-a:
+    image: iptv-gateway-core:local
+    entrypoint: ["test-provider"]
+    profiles: ["test"]
+    environment:
+      FAKE_PROVIDER_BIND: 0.0.0.0:8090
+      FAKE_PROVIDER_BASE_URL: http://toxiproxy:8669
+      FAKE_PROVIDER_FORMAT: ts
+      FAKE_PROVIDER_MAX_CONNECTIONS: "3"
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:8090/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: "no"
+
+  # Provider B sends the same channels as HLS.
+  fake-provider-b:
+    image: iptv-gateway-core:local
+    entrypoint: ["test-provider"]
+    profiles: ["test"]
+    environment:
+      FAKE_PROVIDER_BIND: 0.0.0.0:8090
+      FAKE_PROVIDER_BASE_URL: http://fake-provider-b:8090
+      FAKE_PROVIDER_FORMAT: hls
+      FAKE_PROVIDER_MAX_CONNECTIONS: "3"
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:8090/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: "no"
+
+  failover-acceptance:
+    image: iptv-gateway-core:local
+    entrypoint: ["failover-acceptance"]
+    profiles: ["test"]
+    environment:
+      IPTV_GATEWAY_URL: http://gateway:8080
+      IPTV_OUTPUT_TOKEN: ${IPTV_OUTPUT_TOKEN}
+      IPTV_ADMIN_BOOTSTRAP_TOKEN: ${IPTV_ADMIN_BOOTSTRAP_TOKEN}
+      FAILOVER_PROVIDER_A_URL: http://fake-provider-a:8090
+      FAILOVER_PROVIDER_A_UPSTREAM: fake-provider-a:8090
+      FAILOVER_PROVIDER_B_URL: http://fake-provider-b:8090
+      TOXIPROXY_URL: http://toxiproxy:8474
+      TOXIPROXY_PROXY_PORT: "8669"
+      FAILOVER_ACCEPTANCE_SECONDS: ${FAILOVER_ACCEPTANCE_SECONDS:-10}
+    depends_on:
+      gateway:
+        condition: service_started
+      core:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+      fake-provider-a:
+        condition: service_healthy
+      fake-provider-b:
+        condition: service_healthy
+      toxiproxy:
+        condition: service_started
     restart: "no"
 
   scale-gate:

@@ -1227,6 +1227,7 @@ fn start_process_http_ts_session(
             diagnostics: Arc::clone(&diagnostics),
             recovery: source.recovery,
             process_id: Arc::clone(&process_id),
+            stall_limit: process_stall_limit(source.read_timeout),
         },
         shutdown_rx,
     ));
@@ -1311,6 +1312,9 @@ struct ProcessRestartContext {
     diagnostics: Arc<SessionDiagnostics>,
     recovery: RecoveryPolicy,
     process_id: Arc<AtomicU32>,
+    /// The longest time that a process can run without output. After this
+    /// time, the supervisor stops the process and tries the next stream.
+    stall_limit: Duration,
 }
 
 /// The URLs of one provider pool in one media format.
@@ -1337,6 +1341,46 @@ const PROCESS_QUICK_EXIT_DELAY_BASE: Duration = Duration::from_secs(1);
 
 /// The longest wait before a restart that follows a quick exit.
 const PROCESS_QUICK_EXIT_DELAY_MAX: Duration = Duration::from_secs(8);
+
+/// The number of read timeouts that a process input can run without output.
+///
+/// A process reads the provider through a loopback broker and can wait a long
+/// time for a provider that sends no data. A process also needs more time
+/// than the native adapter to probe the stream at startup.
+const PROCESS_STALL_READ_TIMEOUTS: u32 = 3;
+
+/// The interval between two checks of process output.
+const PROCESS_STALL_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Returns the longest time that a process input can run without output.
+fn process_stall_limit(read_timeout: Duration) -> Duration {
+    read_timeout.saturating_mul(PROCESS_STALL_READ_TIMEOUTS)
+}
+
+/// Tracks the output of one process input.
+struct ProcessOutputWatch {
+    next_sequence: u64,
+    changed: Instant,
+}
+
+impl ProcessOutputWatch {
+    fn new(next_sequence: u64) -> Self {
+        Self {
+            next_sequence,
+            changed: Instant::now(),
+        }
+    }
+
+    /// Returns true when the output did not move for `limit`.
+    fn stalled(&mut self, next_sequence: u64, limit: Duration) -> bool {
+        if next_sequence != self.next_sequence {
+            self.next_sequence = next_sequence;
+            self.changed = Instant::now();
+            return false;
+        }
+        self.changed.elapsed() >= limit
+    }
+}
 
 /// Returns the wait before a restart after `quick_exits` quick exits in sequence.
 ///
@@ -1375,6 +1419,13 @@ async fn supervise_process_input(
     let mut started = Instant::now();
     let mut quick_exits = 0_u32;
     let mut forwarder: Option<StagedForwarder> = None;
+    let mut output = ProcessOutputWatch::new(process.snapshot().next_sequence);
+    let mut stalled = false;
+    // The number of groups that ended before the session had media, with no
+    // recorded failure.
+    let mut silent_moves = 0_usize;
+    let mut output_check = tokio::time::interval(PROCESS_STALL_CHECK_INTERVAL);
+    output_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let exit = tokio::select! {
             biased;
@@ -1387,6 +1438,22 @@ async fn supervise_process_input(
                 break;
             }
             exit = process.wait() => exit,
+            _ = output_check.tick(), if !stalled => {
+                // A provider can accept the request and then send no data.
+                // The process then waits without end, so stop it here.
+                if output.stalled(process.snapshot().next_sequence, context.stall_limit) {
+                    warn!(
+                        provider_pool_id = %context.diagnostics.key().provider_pool_id,
+                        source_id = %context.diagnostics.key().source_id,
+                        generation = context.diagnostics.key().generation,
+                        stall_limit_ms = u64::try_from(context.stall_limit.as_millis()).unwrap_or(u64::MAX),
+                        "media session process input sent no media in the stall limit; stopping the process"
+                    );
+                    stalled = true;
+                    process.request_shutdown();
+                }
+                continue;
+            }
         };
         context.process_id.store(0, Ordering::Relaxed);
         // The ended process can still have media in its staging ring. Copy
@@ -1398,7 +1465,18 @@ async fn supervise_process_input(
             Ok(ProcessExit::Completed { success: true, .. }) => SessionFailureKind::UpstreamEnded,
             _ => SessionFailureKind::UpstreamRead,
         };
-        context.diagnostics.record_failure(failure);
+        let did_not_play = stalled || started.elapsed() < PROCESS_QUICK_EXIT_RUNTIME;
+        // A viewer that waits for its first media stops at the first recorded
+        // failure, and a new session starts again on the first group. Before
+        // the session has media, try each other group before the failure.
+        let silent_move = did_not_play
+            && context.ring.snapshot().next_sequence == 0
+            && silent_moves + 1 < context.groups.len();
+        if silent_move {
+            silent_moves += 1;
+        } else {
+            context.diagnostics.record_failure(failure);
+        }
         warn!(
             provider_pool_id = %context.diagnostics.key().provider_pool_id,
             source_id = %context.diagnostics.key().source_id,
@@ -1412,18 +1490,24 @@ async fn supervise_process_input(
         if started.elapsed() >= context.recovery.max_window() {
             window_deadline = None;
         }
-        if started.elapsed() < PROCESS_QUICK_EXIT_RUNTIME {
+        if did_not_play {
             quick_exits = quick_exits.saturating_add(1);
             // A process starts before it connects to the provider, so a
-            // quick exit is the sign of a stream that does not play.
+            // quick exit or a stall is the sign of a stream that does not
+            // play.
             context.move_on.store(true, Ordering::Relaxed);
         } else {
             quick_exits = 0;
         }
         let restart_delay = quick_exit_restart_delay(quick_exits);
-        let Some(restarted) =
-            restart_process_input(&context, &mut window_deadline, &mut shutdown, restart_delay)
-                .await
+        let Some(restarted) = restart_process_input(
+            &context,
+            &mut window_deadline,
+            &mut shutdown,
+            restart_delay,
+            !silent_move,
+        )
+        .await
         else {
             break;
         };
@@ -1434,6 +1518,8 @@ async fn supervise_process_input(
         process = restarted.process;
         forwarder = Some(restarted.forwarder);
         started = Instant::now();
+        output = ProcessOutputWatch::new(process.snapshot().next_sequence);
+        stalled = false;
     }
     context.process_id.store(0, Ordering::Relaxed);
     // The context holds the provider slot. Dropping it releases the slot.
@@ -1553,6 +1639,7 @@ async fn restart_process_input(
     window_deadline: &mut Option<Instant>,
     shutdown: &mut oneshot::Receiver<()>,
     restart_delay: Duration,
+    keepalive: bool,
 ) -> Option<RestartedProcessInput> {
     let ring = &context.ring;
     let diagnostics = &context.diagnostics;
@@ -1583,14 +1670,18 @@ async fn restart_process_input(
     // Viewers first play the media that the ring still holds. Null packets
     // keep their connections open after that. The new generation starts only
     // when every viewer has read the old one, so no buffered media is lost.
+    // Before the first media, a viewer waits for media and not for null
+    // packets. A move without a recorded failure therefore sends no keepalive.
     let drain = ring.snapshot();
-    let mut keepalive = RecoveryKeepalive::start(
-        ring.clone(),
-        Arc::clone(diagnostics),
-        drain.generation,
-        drain.next_sequence,
-        context.recovery.keepalive_interval(),
-    );
+    let mut keepalive = keepalive.then(|| {
+        RecoveryKeepalive::start(
+            ring.clone(),
+            Arc::clone(diagnostics),
+            drain.generation,
+            drain.next_sequence,
+            context.recovery.keepalive_interval(),
+        )
+    });
     diagnostics.set_state(SessionState::Recovering);
     let drain_started = Instant::now();
 
@@ -1664,8 +1755,10 @@ async fn restart_process_input(
             "media session viewers played buffered media while the new process started"
         );
     }
-    push_final_keepalive_null(ring, diagnostics);
-    keepalive.stop().await;
+    if let Some(keepalive) = keepalive.as_mut() {
+        push_final_keepalive_null(ring, diagnostics);
+        keepalive.stop().await;
+    }
     if diagnostics.is_stopping() || ring.snapshot().closed.is_some() || !diagnostics.has_viewers() {
         staging.close(RingCloseReason::Shutdown);
         let _ = process.shutdown().await;
@@ -6450,6 +6543,148 @@ mod tests {
         .unwrap_or_else(|_| {
             panic!(
                 "an ended MPEG-TS input must move to the HLS stream of the other pool; requests={:?}, sessions={:?}",
+                state.requests.lock().unwrap(),
+                manager.list_snapshots(),
+            )
+        });
+        assert_eq!(
+            manager.provider_snapshot("pool-a").unwrap().active_sessions,
+            0,
+            "the move must release the slot of the first pool"
+        );
+        {
+            let requests = state.requests.lock().unwrap();
+            assert!(requests.get("b/master.m3u8").is_some_and(|hits| *hits >= 1));
+            assert!(requests.get("b/segment.ts").is_some_and(|hits| *hits >= 1));
+        }
+
+        reader.abort();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn silent_process_input_moves_to_an_hls_stream_of_another_pool() {
+        use std::collections::HashMap;
+
+        use axum::{
+            Router,
+            body::Body,
+            extract::{Path, State},
+            http::{HeaderValue, StatusCode, header},
+            response::{IntoResponse, Response},
+            routing::get,
+        };
+        use tokio::{net::TcpListener, time::timeout};
+
+        #[derive(Clone)]
+        struct UpstreamState {
+            requests: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+            fixture: Arc<Vec<u8>>,
+        }
+
+        // Pool A accepts each request and then sends no data.
+        // Pool B serves the same channel as HLS.
+        async fn upstream(
+            State(state): State<UpstreamState>,
+            Path(path): Path<String>,
+        ) -> Response {
+            *state
+                .requests
+                .lock()
+                .unwrap()
+                .entry(path.clone())
+                .or_default() += 1;
+            match path.as_str() {
+                "a/live.ts" => Response::new(Body::from_stream(futures_util::stream::pending::<
+                    Result<bytes::Bytes, std::io::Error>,
+                >())),
+                "b/master.m3u8" => {
+                    let mut response = Response::new(Body::from(
+                        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1,Segment\nsegment.ts\n#EXT-X-ENDLIST\n",
+                    ));
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/vnd.apple.mpegurl"),
+                    );
+                    response
+                }
+                "b/segment.ts" => Response::new(Body::from(state.fixture.as_ref().clone())),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let state = UpstreamState {
+            requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            fixture: Arc::new(fixed_adapter_fixture()),
+        };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/{*path}", get(upstream))
+                    .with_state(server_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let manager = HttpTsSessionManager::new(Client::new());
+        manager.configure_provider(ProviderSpec::new("pool-a", 1));
+        manager.configure_provider(ProviderSpec::new("pool-b", 1));
+        let mut source = HttpTsSourceSpec::new(
+            HttpTsSessionKey::new("pool-a", "silent-channel", 1),
+            format!("http://{address}/a/live.ts"),
+            MpegTsRingConfig::new(64, 0).unwrap(),
+        );
+        source.set_adapter_policy(InputAdapterPolicy::Ffmpeg);
+        // The stall limit is three read timeouts.
+        source.set_read_timeout(Duration::from_secs(1));
+        let mut hls =
+            HttpTsEndpoint::for_provider("pool-b", format!("http://{address}/b/master.m3u8"));
+        hls.set_input_format(BrokeredInputFormat::Hls(crate::HlsBrokerConfig::default()));
+        source.add_alternate(hls);
+        let viewer = manager.open(source).await.unwrap();
+        let mut stream = viewer.into_byte_stream();
+        let reader = tokio::spawn(async move { while stream.next().await.is_some() {} });
+
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let moved = manager
+                    .provider_snapshot("pool-b")
+                    .is_some_and(|snapshot| snapshot.active_sessions == 1);
+                let snapshot = manager
+                    .list_snapshots()
+                    .into_iter()
+                    .next()
+                    .expect("the session must stay registered while a viewer remains");
+                if moved
+                    && snapshot.active_provider_pool_id.as_deref() == Some("pool-b")
+                    && snapshot.ring.generation >= 1
+                    && snapshot.ring.next_sequence > 0
+                    && snapshot.ring.closed.is_none()
+                {
+                    // The silent pool A records no failure. The short HLS
+                    // playlist of pool B can end, which is the only failure.
+                    assert_ne!(
+                        snapshot.first_failure,
+                        Some(SessionFailureKind::UpstreamRead),
+                        "a move before the first media must not record a failure"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "a silent MPEG-TS input must move to the HLS stream of the other pool; requests={:?}, sessions={:?}",
                 state.requests.lock().unwrap(),
                 manager.list_snapshots(),
             )

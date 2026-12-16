@@ -51,6 +51,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cp /build/target/release/fault-acceptance /tmp/fault-acceptance && \
     cp /build/target/release/live-acceptance /tmp/live-acceptance && \
     cp /build/target/release/jellyfin-acceptance /tmp/jellyfin-acceptance && \
+    cp /build/target/release/failover-acceptance /tmp/failover-acceptance && \
     cp /build/target/release/scale-gate /tmp/scale-gate
 
 FROM debian:bookworm-slim AS runtime
@@ -66,6 +67,7 @@ COPY --from=builder /tmp/media-acceptance /usr/local/bin/media-acceptance
 COPY --from=builder /tmp/fault-acceptance /usr/local/bin/fault-acceptance
 COPY --from=builder /tmp/live-acceptance /usr/local/bin/live-acceptance
 COPY --from=builder /tmp/jellyfin-acceptance /usr/local/bin/jellyfin-acceptance
+COPY --from=builder /tmp/failover-acceptance /usr/local/bin/failover-acceptance
 COPY --from=builder /tmp/scale-gate /usr/local/bin/scale-gate
 COPY tests/fixtures/scale-gate-baseline.json /app/tests/fixtures/scale-gate-baseline.json
 COPY LICENSE THIRD_PARTY_NOTICES.md /app/

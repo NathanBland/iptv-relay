@@ -57,8 +57,11 @@ A process adapter session can move to another provider stream when its input sto
 2. If the process stops in less than 10 seconds, the relay tries the next stream in plan order first.
 3. The relay gets a slot in the pool of the next stream before it starts the process. If the pool has no free slot, the relay goes to the next stream.
 4. When the process starts on a stream of another pool, the relay releases the slot of the old pool.
+5. If the process sends no media for three read timeouts, the relay stops the process. The default limit is 15 seconds. The relay then tries the next stream in plan order first.
 
 A process starts before it connects to the provider. Thus a startup failure of a process adapter shows as a quick stop, and recovery moves to the next stream.
+
+Before a session sends its first media, a stop of one stream is not a session failure. The relay tries each other pool and format first. A viewer that waits for its first media thus stays on the same session. The relay records a failure only when the last stream also stops.
 
 The **Sessions** page shows the active provider pool. When a session moves to another pool, the page shows **Now on** and the new pool.
 

@@ -298,8 +298,9 @@ impl AuditedProcessCommand {
     }
 
     /// Spawns the command into an existing ring that stays open when the
-    /// process ends on its own. The owner restarts the input or closes the
-    /// ring. A shutdown request still closes the ring.
+    /// process ends. The owner restarts the input or closes the ring. A
+    /// shutdown request also leaves the ring open, so the owner can stop a
+    /// stalled process and restart the input.
     fn spawn_into(self, ring: MpegTsRing) -> Result<ProcessInputSession, ProcessAdapterError> {
         spawn_command(self, ring, RingOnExit::KeepOpen)
     }
@@ -838,8 +839,7 @@ where
     })
 }
 
-/// What the process supervisor does with the ring when the process ends on
-/// its own.
+/// What the process supervisor does with the ring when the process ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RingOnExit {
     /// Close the ring with the exit reason.
@@ -936,7 +936,7 @@ async fn supervise_process(
         tokio::select! {
             biased;
             _ = &mut shutdown => {
-                ring.ring.close(RingCloseReason::Shutdown);
+                ring.close_for_exit(RingCloseReason::Shutdown);
                 break terminate_and_reap(&mut child).await;
             }
             read = stdout.read(&mut buffer) => {

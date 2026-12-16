@@ -170,4 +170,18 @@ if printf '%s\n' "$CONFIG_OUTPUT" | grep -q 'playwright.config.ts'; then
   exit 1
 fi
 
+# The type-only API file is outside the web coverage report and the gate.
+mkdir -p "$TEST_DIR/apps/web/src/lib/api"
+printf '%s\n' 'export interface Example { id: string }' > "$TEST_DIR/apps/web/src/lib/api/types.ts"
+TYPES_OUTPUT=$(cd "$TEST_DIR" && \
+  FAKE_COVERAGE_JSON='{"data":[{"files":[{"filename":"src/lib.rs","lines":[{"line_number":2,"count":1}]}]}]}' \
+  PATH="$TEST_DIR/bin:$PATH" \
+  GITHUB_BASE_REF=base \
+  "$COVERAGE_SCRIPT" 95)
+if printf '%s\n' "$TYPES_OUTPUT" | grep -q 'src/lib/api/types.ts'; then
+  echo "Expected the type-only API file to stay outside the production gate." >&2
+  printf '%s\n' "$TYPES_OUTPUT" >&2
+  exit 1
+fi
+
 echo "Changed-line coverage script tests passed."
