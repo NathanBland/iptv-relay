@@ -1049,8 +1049,8 @@ impl ProblemDetails {
 
 #[derive(Debug, OpenApi)]
 #[openapi(
-    paths(auth_status, login, logout, oidc_start, oidc_callback, list_operator_api_tokens, create_operator_api_token, rotate_operator_api_token, revoke_operator_api_token, system_info, support_bundle, support_logs, support_stream_sessions, settings_schema, get_effective_settings, list_operator_overrides, get_operator_scope_global, replace_operator_scope_global, list_operator_revisions_global, rollback_operator_scope_global, get_operator_scope_provider, replace_operator_scope_provider, list_operator_revisions_provider, rollback_operator_scope_provider, get_operator_scope_group, replace_operator_scope_group, list_operator_revisions_group, rollback_operator_scope_group, list_sources, create_source, delete_source, update_source, update_source_refresh_interval, trigger_source_sync, source_sync_status, cancel_source_sync, reset_source_circuit_breaker, list_groups, list_jobs, cancel_job, list_dead_letters, get_dead_letter, replay_dead_letter, close_dead_letter, list_channels, create_channel, channel_preview, channel_stream, set_channel_enabled, set_channel_name, set_group_enabled, set_all_groups_enabled, list_programmes, reconcile_epg_mappings, list_reconciliation_revisions, rollback_reconciliation, list_epg_mappings, list_unmapped_channels, list_review_candidates, search_epg_channels, set_channel_epg_mapping, remove_channel_epg_mapping, resolve_review, list_events, list_event_templates, create_event_template, update_event_template, delete_event_template, list_event_channels, scan_event_channels, prune_event_channels, suggest_event_templates, list_sessions, terminate_session, session_events, catalog_events, jellyfin_setup, rotate_jellyfin_token, list_lineup_templates, create_lineup_template, delete_lineup_template, list_lineup_categories, list_lineup_template_channels, apply_lineup_template, list_stream_health, stream_health_stats, trigger_health_check, rank_all_streams, best_stream_for_channel, list_users, create_user, update_user, delete_user, list_channel_aliases, create_channel_alias, import_channel_aliases, delete_channel_alias, resolve_channel_alias, list_recording_rules, create_recording_rule, delete_recording_rule, list_recordings, create_recording, delete_recording, recording_stats, list_stream_profiles, create_stream_profile, delete_stream_profile, assign_stream_profile, remove_stream_profile, get_region_settings, update_region_settings, apply_region_filter),
-    components(schemas(LoginRequest, LogoutRequest, OidcCallbackQuery, AuthUser, AuthStatus, OperatorApiTokenResponse, IssuedOperatorApiTokenResponse, CreateOperatorApiTokenRequest, RotateOperatorApiTokenRequest, AuthUser, RuntimeVersions, SystemInfo, SupportLogEntry, stream_sessions::StreamSessionRecord, stream_sessions::StreamSessionEndReason, stream_sessions::RemuxSessionSummary, SupportBundleResponse, SettingDefinition, EffectiveSetting, InheritanceSource, ApplyRequirement, EffectiveSettingsResponse, OperatorSettingScope, OperatorOverridesResponse, OperatorScopeResponse, ReplaceOperatorScopeRequest, OperatorRevisionResponse, RollbackOperatorScopeRequest, SourceResponse, CreateSourceRequest, UpdateSourceRequest, UpdateRefreshIntervalRequest, SourceSyncResponse, SourceSyncStatusResponse, GroupResponse, JobResponse, ChannelRecord, ChannelResponse, ChannelPageResponse, CreateChannelRequest, SetChannelNameRequest, ProgrammeResponse, ProgrammePageResponse, PageQuery, DynamicEventResponse, EventScanResponse, EventScanSkipResponse, EventTemplateResponse, CreateEventTemplateRequest, UpdateEventTemplateRequest, EventChannelResponse, EventTemplateSuggestionResponse, SessionResponse, JellyfinSetup, RotateJellyfinTokenRequest, SaveResult, ProblemDetails, LineupTemplateResponse, CreateLineupTemplateRequest, LineupCategoryResponse, LineupChannelResponse, LineupApplyStatsResponse, EpgMappingResponse, EpgMappingPageResponse, UnmappedChannelResponse, UnmappedChannelPageResponse, ReviewCandidateResponse, EpgChannelSearchResponse, EpgReconcileResponse, ReconciliationRevisionResponse, ReconciliationRollbackResponse, RollbackReconciliationRequest, SetEpgMappingRequest, ResolveReviewRequest, StreamHealthResponse, StreamHealthItem, StreamHealthStatsResponse, HealthCheckTriggerResponse, StreamRankResponse, BestStreamResponse, UserResponse, CreateUserRequest, UpdateUserRequest, ChannelAliasResponse, ChannelAliasPageResponse, CreateChannelAliasRequest, ResolveAliasResponse, RecordingRuleResponse, CreateRecordingRuleRequest, RecordingResponse, RecordingPageResponse, CreateRecordingRequest, RecordingStatsResponse, StreamProfileResponse, CreateStreamProfileRequest, AssignStreamProfileRequest, RegionSettingsResponse, RegionSettingsDto, RegionPrefixResponse, UpdateRegionSettingsRequest, ApplyRegionFilterRequest, RegionFilterResponse)),
+    paths(auth_status, login, logout, oidc_start, oidc_callback, list_operator_api_tokens, create_operator_api_token, rotate_operator_api_token, revoke_operator_api_token, system_info, support_bundle, support_logs, support_stream_sessions, settings_schema, get_effective_settings, list_operator_overrides, get_operator_scope_global, replace_operator_scope_global, list_operator_revisions_global, rollback_operator_scope_global, get_operator_scope_provider, replace_operator_scope_provider, list_operator_revisions_provider, rollback_operator_scope_provider, get_operator_scope_group, replace_operator_scope_group, list_operator_revisions_group, rollback_operator_scope_group, list_sources, create_source, delete_source, update_source, update_source_refresh_interval, trigger_source_sync, source_sync_status, cancel_source_sync, reset_source_circuit_breaker, list_groups, list_jobs, cancel_job, list_dead_letters, get_dead_letter, replay_dead_letter, close_dead_letter, list_channels, create_channel, channel_preview, channel_stream, set_channel_enabled, set_channel_name, list_channel_links, set_channel_link, set_group_enabled, set_all_groups_enabled, list_programmes, reconcile_epg_mappings, list_reconciliation_revisions, rollback_reconciliation, list_epg_mappings, list_unmapped_channels, list_review_candidates, search_epg_channels, set_channel_epg_mapping, remove_channel_epg_mapping, resolve_review, list_events, list_event_templates, create_event_template, update_event_template, delete_event_template, list_event_channels, scan_event_channels, prune_event_channels, suggest_event_templates, list_sessions, terminate_session, session_events, catalog_events, jellyfin_setup, rotate_jellyfin_token, list_lineup_templates, create_lineup_template, delete_lineup_template, list_lineup_categories, list_lineup_template_channels, apply_lineup_template, list_stream_health, stream_health_stats, trigger_health_check, rank_all_streams, best_stream_for_channel, list_users, create_user, update_user, delete_user, list_channel_aliases, create_channel_alias, import_channel_aliases, delete_channel_alias, resolve_channel_alias, list_recording_rules, create_recording_rule, delete_recording_rule, list_recordings, create_recording, delete_recording, recording_stats, list_stream_profiles, create_stream_profile, delete_stream_profile, assign_stream_profile, remove_stream_profile, get_region_settings, update_region_settings, apply_region_filter),
+    components(schemas(LoginRequest, LogoutRequest, OidcCallbackQuery, AuthUser, AuthStatus, OperatorApiTokenResponse, IssuedOperatorApiTokenResponse, CreateOperatorApiTokenRequest, RotateOperatorApiTokenRequest, AuthUser, RuntimeVersions, SystemInfo, SupportLogEntry, stream_sessions::StreamSessionRecord, stream_sessions::StreamSessionEndReason, stream_sessions::RemuxSessionSummary, SupportBundleResponse, SettingDefinition, EffectiveSetting, InheritanceSource, ApplyRequirement, EffectiveSettingsResponse, OperatorSettingScope, OperatorOverridesResponse, OperatorScopeResponse, ReplaceOperatorScopeRequest, OperatorRevisionResponse, RollbackOperatorScopeRequest, SourceResponse, CreateSourceRequest, UpdateSourceRequest, UpdateRefreshIntervalRequest, SourceSyncResponse, SourceSyncStatusResponse, GroupResponse, JobResponse, ChannelRecord, ChannelResponse, ChannelPageResponse, CreateChannelRequest, SetChannelNameRequest, ChannelLinkResponse, ChannelLinkDecisionRequest, SetChannelLinkRequest, ProgrammeResponse, ProgrammePageResponse, PageQuery, DynamicEventResponse, EventScanResponse, EventScanSkipResponse, EventTemplateResponse, CreateEventTemplateRequest, UpdateEventTemplateRequest, EventChannelResponse, EventTemplateSuggestionResponse, SessionResponse, JellyfinSetup, RotateJellyfinTokenRequest, SaveResult, ProblemDetails, LineupTemplateResponse, CreateLineupTemplateRequest, LineupCategoryResponse, LineupChannelResponse, LineupApplyStatsResponse, EpgMappingResponse, EpgMappingPageResponse, UnmappedChannelResponse, UnmappedChannelPageResponse, ReviewCandidateResponse, EpgChannelSearchResponse, EpgReconcileResponse, ReconciliationRevisionResponse, ReconciliationRollbackResponse, RollbackReconciliationRequest, SetEpgMappingRequest, ResolveReviewRequest, StreamHealthResponse, StreamHealthItem, StreamHealthStatsResponse, HealthCheckTriggerResponse, StreamRankResponse, BestStreamResponse, UserResponse, CreateUserRequest, UpdateUserRequest, ChannelAliasResponse, ChannelAliasPageResponse, CreateChannelAliasRequest, ResolveAliasResponse, RecordingRuleResponse, CreateRecordingRuleRequest, RecordingResponse, RecordingPageResponse, CreateRecordingRequest, RecordingStatsResponse, StreamProfileResponse, CreateStreamProfileRequest, AssignStreamProfileRequest, RegionSettingsResponse, RegionSettingsDto, RegionPrefixResponse, UpdateRegionSettingsRequest, ApplyRegionFilterRequest, RegionFilterResponse)),
     tags((name = "authentication"), (name = "system"), (name = "settings"), (name = "sources"), (name = "jobs"), (name = "channels"), (name = "guide"), (name = "sessions"), (name = "configuration"), (name = "lineups"), (name = "streams"), (name = "users"), (name = "aliases"), (name = "recordings"), (name = "stream-profiles"))
 )]
 pub struct ApiDoc;
@@ -1293,6 +1293,14 @@ fn guide_control_routes() -> Router<AppState> {
         .route(
             "/api/v1/channels/{channel_id}/name",
             axum::routing::patch(set_channel_name),
+        )
+        .route(
+            "/api/v1/channels/{channel_id}/links",
+            get(list_channel_links),
+        )
+        .route(
+            "/api/v1/channels/{channel_id}/links/{linked_channel_id}",
+            axum::routing::put(set_channel_link),
         )
         .route(
             "/api/v1/groups/{group_name}/enabled",
@@ -4875,6 +4883,194 @@ async fn set_channel_enabled(
         .into_response()
     } else {
         not_found()
+    }
+}
+
+/// One channel whose streams the channel can use as fallbacks.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ChannelLinkResponse {
+    linked_channel_id: Uuid,
+    linked_channel_name: String,
+    /// A linked channel can stay disabled. Its streams are still fallbacks.
+    linked_channel_enabled: bool,
+    provider_account_id: Option<Uuid>,
+    provider_name: Option<String>,
+    /// The best health status of the streams of the linked channel.
+    stream_health: Option<String>,
+    /// `tvg_id`, `alias`, `name`, or `manual`.
+    method: String,
+    confidence: f32,
+    /// `applied` and `manual` links are in use. `review` links wait for an
+    /// operator. `rejected` links are not in use.
+    review_status: String,
+    /// The order of the link among the links of the channel. Lower is first.
+    position: i32,
+}
+
+impl From<iptv_persistence::ChannelLinkRow> for ChannelLinkResponse {
+    fn from(row: iptv_persistence::ChannelLinkRow) -> Self {
+        Self {
+            linked_channel_id: row.linked_channel_id,
+            linked_channel_name: row.linked_channel_name,
+            linked_channel_enabled: row.linked_channel_enabled,
+            provider_account_id: row.linked_provider_account_id,
+            provider_name: row.linked_provider_name,
+            stream_health: row.linked_stream_health,
+            method: row.method,
+            confidence: row.confidence,
+            review_status: row.review_status,
+            position: row.position,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum ChannelLinkDecisionRequest {
+    Link,
+    Unlink,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SetChannelLinkRequest {
+    /// `link` uses the linked channel as a fallback. `unlink` stops it, and
+    /// automatic linking does not restore it.
+    decision: ChannelLinkDecisionRequest,
+    /// The order of the link. Lower is first. The default is 0.
+    #[serde(default)]
+    position: i32,
+}
+
+fn channel_links_database_required() -> Response {
+    ProblemDetails::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "database-required",
+        "Database required",
+        "channel links are available only when a database is configured",
+    )
+    .response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/channels/{channel_id}/links",
+    tag = "channels",
+    params(("channel_id" = String, Path, description = "Channel identifier")),
+    responses(
+        (status = 200, body = [ChannelLinkResponse], description = "Linked channels, in use first, in fallback order"),
+        (status = 401, body = ProblemDetails),
+        (status = 404, body = ProblemDetails)
+    )
+)]
+async fn list_channel_links(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(channel_id): Path<String>,
+) -> Response {
+    if let Some(response) = require_admin(&state, &headers) {
+        return response;
+    }
+    let Some(uuid) = Uuid::parse_str(&channel_id).ok() else {
+        return not_found();
+    };
+    let Some(catalog) = &state.catalog_repository else {
+        return channel_links_database_required();
+    };
+    match catalog.get_channel(uuid).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(),
+        Err(error) => return persistence_error_response(error),
+    }
+    match catalog.list_channel_links(uuid).await {
+        Ok(rows) => Json(
+            rows.into_iter()
+                .map(ChannelLinkResponse::from)
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(error) => persistence_error_response(error),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/channels/{channel_id}/links/{linked_channel_id}",
+    tag = "channels",
+    params(
+        ("channel_id" = String, Path, description = "Channel identifier"),
+        ("linked_channel_id" = String, Path, description = "Identifier of the linked channel")
+    ),
+    request_body = SetChannelLinkRequest,
+    responses(
+        (status = 200, body = [ChannelLinkResponse], description = "The links of the channel after the change"),
+        (status = 401, body = ProblemDetails),
+        (status = 404, body = ProblemDetails),
+        (status = 422, body = ProblemDetails)
+    )
+)]
+async fn set_channel_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((channel_id, linked_channel_id)): Path<(String, String)>,
+    Json(request): Json<SetChannelLinkRequest>,
+) -> Response {
+    if let Some(response) = require_admin_mutation(&state, &headers) {
+        return response;
+    }
+    let (Ok(uuid), Ok(linked)) = (
+        Uuid::parse_str(&channel_id),
+        Uuid::parse_str(&linked_channel_id),
+    ) else {
+        return not_found();
+    };
+    if uuid == linked {
+        return ProblemDetails::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid-channel-link",
+            "Invalid channel link",
+            "a channel cannot link to itself",
+        )
+        .response();
+    }
+    if !(0..=10_000).contains(&request.position) {
+        return ProblemDetails::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid-channel-link",
+            "Invalid channel link",
+            "position must be from 0 to 10000",
+        )
+        .response();
+    }
+    let Some(catalog) = &state.catalog_repository else {
+        return channel_links_database_required();
+    };
+    for id in [uuid, linked] {
+        match catalog.get_channel(id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return not_found(),
+            Err(error) => return persistence_error_response(error),
+        }
+    }
+    let decision = match request.decision {
+        ChannelLinkDecisionRequest::Link => iptv_persistence::ChannelLinkDecision::Link,
+        ChannelLinkDecisionRequest::Unlink => iptv_persistence::ChannelLinkDecision::Unlink,
+    };
+    if let Err(error) = catalog
+        .set_channel_link(uuid, linked, decision, request.position)
+        .await
+    {
+        return persistence_error_response(error);
+    }
+    match catalog.list_channel_links(uuid).await {
+        Ok(rows) => Json(
+            rows.into_iter()
+                .map(ChannelLinkResponse::from)
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(error) => persistence_error_response(error),
     }
 }
 
@@ -14813,6 +15009,102 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Channel links: link, reorder, unlink, and errors.
+        let linked_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO channels (id, channel_number, name, group_name, enabled) VALUES ($1, '42', 'Network One B', 'Database Group', false)",
+        )
+        .bind(linked_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let links_path = format!("/api/v1/channels/{channel_id}/links");
+        let empty = app
+            .clone()
+            .oneshot(admin_request("GET", links_path.clone(), None))
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(response_text(empty).await, "[]");
+        let link_path = format!("{links_path}/{linked_id}");
+        let linked = app
+            .clone()
+            .oneshot(admin_request(
+                "PUT",
+                link_path.clone(),
+                Some(r#"{"decision":"link","position":3}"#.to_owned()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(linked.status(), StatusCode::OK);
+        let linked: serde_json::Value = serde_json::from_str(&response_text(linked).await).unwrap();
+        assert_eq!(linked[0]["linkedChannelId"], linked_id.to_string());
+        assert_eq!(linked[0]["linkedChannelName"], "Network One B");
+        assert_eq!(linked[0]["linkedChannelEnabled"], false);
+        assert_eq!(linked[0]["method"], "manual");
+        assert_eq!(linked[0]["reviewStatus"], "manual");
+        assert_eq!(linked[0]["position"], 3);
+        assert!(linked[0]["streamHealth"].is_null());
+        let unlinked = app
+            .clone()
+            .oneshot(admin_request(
+                "PUT",
+                link_path.clone(),
+                Some(r#"{"decision":"unlink"}"#.to_owned()),
+            ))
+            .await
+            .unwrap();
+        let unlinked: serde_json::Value =
+            serde_json::from_str(&response_text(unlinked).await).unwrap();
+        assert_eq!(unlinked[0]["reviewStatus"], "rejected");
+        let listed_links = app
+            .clone()
+            .oneshot(admin_request("GET", links_path.clone(), None))
+            .await
+            .unwrap();
+        let listed_links: serde_json::Value =
+            serde_json::from_str(&response_text(listed_links).await).unwrap();
+        assert_eq!(listed_links[0]["reviewStatus"], "rejected");
+        for (path, body, status) in [
+            (
+                format!("{links_path}/{channel_id}"),
+                r#"{"decision":"link"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                link_path.clone(),
+                r#"{"decision":"link","position":-1}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                format!("{links_path}/{}", Uuid::now_v7()),
+                r#"{"decision":"link"}"#,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                format!("{links_path}/not-a-uuid"),
+                r#"{"decision":"link"}"#,
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(admin_request("PUT", path, Some(body.to_owned())))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{body}");
+        }
+        let missing_links = app
+            .clone()
+            .oneshot(admin_request(
+                "GET",
+                format!("/api/v1/channels/{}/links", Uuid::now_v7()),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing_links.status(), StatusCode::NOT_FOUND);
         let group_enabled = app
             .clone()
             .oneshot(admin_request(

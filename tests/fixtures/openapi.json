@@ -217,6 +217,76 @@
         ],
         "type": "object"
       },
+      "ChannelLinkDecisionRequest": {
+        "enum": [
+          "link",
+          "unlink"
+        ],
+        "type": "string"
+      },
+      "ChannelLinkResponse": {
+        "description": "One channel whose streams the channel can use as fallbacks.",
+        "properties": {
+          "confidence": {
+            "format": "float",
+            "type": "number"
+          },
+          "linkedChannelEnabled": {
+            "description": "A linked channel can stay disabled. Its streams are still fallbacks.",
+            "type": "boolean"
+          },
+          "linkedChannelId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "linkedChannelName": {
+            "type": "string"
+          },
+          "method": {
+            "description": "`tvg_id`, `alias`, `name`, or `manual`.",
+            "type": "string"
+          },
+          "position": {
+            "description": "The order of the link among the links of the channel. Lower is first.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "providerAccountId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "providerName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewStatus": {
+            "description": "`applied` and `manual` links are in use. `review` links wait for an\noperator. `rejected` links are not in use.",
+            "type": "string"
+          },
+          "streamHealth": {
+            "description": "The best health status of the streams of the linked channel.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "linkedChannelId",
+          "linkedChannelName",
+          "linkedChannelEnabled",
+          "method",
+          "confidence",
+          "reviewStatus",
+          "position"
+        ],
+        "type": "object"
+      },
       "ChannelPageResponse": {
         "properties": {
           "items": {
@@ -2874,6 +2944,23 @@
         ],
         "type": "object"
       },
+      "SetChannelLinkRequest": {
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/ChannelLinkDecisionRequest",
+            "description": "`link` uses the linked channel as a fallback. `unlink` stops it, and\nautomatic linking does not restore it."
+          },
+          "position": {
+            "description": "The order of the link. Lower is first. The default is 0.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      },
       "SetChannelNameRequest": {
         "properties": {
           "nameOverride": {
@@ -3059,6 +3146,10 @@
           "name": {
             "type": "string"
           },
+          "playbackPriority": {
+            "format": "int32",
+            "type": "integer"
+          },
           "refreshIntervalSeconds": {
             "format": "int32",
             "type": "integer"
@@ -3083,7 +3174,8 @@
           "timezone",
           "enabled",
           "cbConsecutiveFailures",
-          "alternativeBaseUrls"
+          "alternativeBaseUrls",
+          "playbackPriority"
         ],
         "type": "object"
       },
@@ -3782,6 +3874,14 @@
             ]
           },
           "maxConnections": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "playbackPriority": {
+            "description": "Provider playback priority, 0 to 1000. A lower value plays first.",
             "format": "int32",
             "type": [
               "integer",
@@ -5060,6 +5160,143 @@
         },
         "tags": [
           "guide"
+        ]
+      }
+    },
+    "/api/v1/channels/{channel_id}/links": {
+      "get": {
+        "operationId": "list_channel_links",
+        "parameters": [
+          {
+            "description": "Channel identifier",
+            "in": "path",
+            "name": "channel_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ChannelLinkResponse"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Linked channels, in use first, in fallback order"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "channels"
+        ]
+      }
+    },
+    "/api/v1/channels/{channel_id}/links/{linked_channel_id}": {
+      "put": {
+        "operationId": "set_channel_link",
+        "parameters": [
+          {
+            "description": "Channel identifier",
+            "in": "path",
+            "name": "channel_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Identifier of the linked channel",
+            "in": "path",
+            "name": "linked_channel_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetChannelLinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ChannelLinkResponse"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The links of the channel after the change"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "channels"
         ]
       }
     },

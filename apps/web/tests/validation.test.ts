@@ -84,7 +84,9 @@ describe('management form schemas', () => {
   })
 
   it('requires safe provider settings when a source is edited', () => {
-    expect(sourceUpdateSchema.safeParse({ maxConnections: 3, timezone: 'America/Denver', enabled: true, alternativeBaseUrls: '' }).success).toBe(true)
+    expect(sourceUpdateSchema.safeParse({ maxConnections: 3, playbackPriority: 100, timezone: 'America/Denver', enabled: true, alternativeBaseUrls: '' }).success).toBe(true)
+    expect(sourceUpdateSchema.safeParse({ maxConnections: 3, playbackPriority: 1001, timezone: 'UTC', enabled: true, alternativeBaseUrls: '' }).success).toBe(false)
+    expect(sourceUpdateSchema.safeParse({ maxConnections: 3, playbackPriority: -1, timezone: 'UTC', enabled: true, alternativeBaseUrls: '' }).success).toBe(false)
     expect(sourceUpdateSchema.safeParse({ maxConnections: 0, timezone: ' ', enabled: true }).success).toBe(false)
   })
 
