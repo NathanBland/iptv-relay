@@ -2989,6 +2989,153 @@ async fn playback_plan_appends_streams_of_linked_channels() {
     drop_isolated_schema(&admin, &schema).await;
 }
 
+async fn insert_auto_link_channel(
+    pool: &sqlx::PgPool,
+    account_id: uuid::Uuid,
+    name: &str,
+    canonical_key: &str,
+) -> uuid::Uuid {
+    let channel_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        r"
+        INSERT INTO channels
+            (id, channel_number, name, provider_account_id, canonical_key)
+        VALUES ($1, $2, $3, $4, $5)
+        ",
+    )
+    .bind(channel_id)
+    .bind(format!("auto-{channel_id}"))
+    .bind(name)
+    .bind(account_id)
+    .bind(canonical_key)
+    .execute(pool)
+    .await
+    .unwrap();
+    channel_id
+}
+
+async fn link_status(
+    pool: &sqlx::PgPool,
+    channel_id: uuid::Uuid,
+    linked_channel_id: uuid::Uuid,
+) -> Option<(String, String)> {
+    sqlx::query_as(
+        "SELECT method, review_status FROM channel_links \
+         WHERE channel_id = $1 AND linked_channel_id = $2",
+    )
+    .bind(channel_id)
+    .bind(linked_channel_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn channel_link_reconciliation_links_channels_across_providers() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let catalog = CatalogRepository::new(pool.clone());
+    let provider_a = uuid::Uuid::now_v7();
+    let provider_b = uuid::Uuid::now_v7();
+    for account_id in [provider_a, provider_b] {
+        sqlx::query(
+            r"
+            INSERT INTO provider_accounts
+                (id, name, source_type, base_url_template, max_connections)
+            VALUES ($1, $2, 'm3u', 'https://provider.test/', 2)
+            ",
+        )
+        .bind(account_id)
+        .bind(format!("auto-link-{account_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO channel_aliases (id, canonical_name, alias) VALUES ($1, 'Brand+', 'Brand Plus East')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The same tvg-id. The names differ.
+    let tvg_a = insert_auto_link_channel(&pool, provider_a, "Network One HD", "net1.test").await;
+    let tvg_b = insert_auto_link_channel(&pool, provider_b, "Other name", " NET1.test").await;
+    // The same canonical alias name.
+    let alias_a = insert_auto_link_channel(&pool, provider_a, "Brand+", "stream:a-brand").await;
+    let alias_b =
+        insert_auto_link_channel(&pool, provider_b, "Brand Plus East", "stream:b-brand").await;
+    // The same normalized name. Provider B has two matches.
+    let name_a = insert_auto_link_channel(&pool, provider_a, "Network Two", "stream:a-two").await;
+    let name_b1 = insert_auto_link_channel(&pool, provider_b, "network two", "stream:b-two").await;
+    let name_b2 =
+        insert_auto_link_channel(&pool, provider_b, "Network  Two", "stream:b-two-2").await;
+    // A channel of the same provider never links.
+    let same_provider =
+        insert_auto_link_channel(&pool, provider_a, "Network One HD", "stream:a-one").await;
+
+    // An operator unlink and a stale automatic link exist before the pass.
+    catalog
+        .set_channel_link(tvg_b, tvg_a, ChannelLinkDecision::Unlink, 0)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_links (channel_id, linked_channel_id, method, review_status) \
+         VALUES ($1, $2, 'name', 'applied')",
+    )
+    .bind(alias_a)
+    .bind(name_b1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let stats = catalog.reconcile_channel_links().await.unwrap();
+    assert_eq!(stats.links_removed, 1);
+
+    let applied = |method: &str| Some((method.to_owned(), "applied".to_owned()));
+    let review = |method: &str| Some((method.to_owned(), "review".to_owned()));
+    assert_eq!(link_status(&pool, tvg_a, tvg_b).await, applied("tvg_id"));
+    assert_eq!(
+        link_status(&pool, tvg_b, tvg_a).await,
+        Some(("manual".to_owned(), "rejected".to_owned()))
+    );
+    assert_eq!(link_status(&pool, alias_a, alias_b).await, applied("alias"));
+    assert_eq!(link_status(&pool, alias_b, alias_a).await, applied("alias"));
+    assert_eq!(link_status(&pool, name_a, name_b1).await, review("name"));
+    assert_eq!(link_status(&pool, name_a, name_b2).await, review("name"));
+    assert_eq!(link_status(&pool, name_b1, name_a).await, applied("name"));
+    assert_eq!(link_status(&pool, name_b2, name_a).await, applied("name"));
+    assert_eq!(link_status(&pool, alias_a, name_b1).await, None);
+    assert_eq!(link_status(&pool, same_provider, tvg_a).await, None);
+    assert_eq!(link_status(&pool, tvg_a, same_provider).await, None);
+    assert_eq!(stats.review_queued, 2);
+    assert_eq!(stats.links_applied, 5);
+
+    // An operator decision stays after the next pass. The pass is stable.
+    catalog
+        .set_channel_link(name_a, name_b2, ChannelLinkDecision::Link, 0)
+        .await
+        .unwrap();
+    let again = catalog.reconcile_channel_links().await.unwrap();
+    assert_eq!(again.links_removed, 0);
+    assert_eq!(
+        link_status(&pool, name_a, name_b2).await,
+        Some(("manual".to_owned(), "manual".to_owned()))
+    );
+    assert_eq!(link_status(&pool, name_a, name_b1).await, review("name"));
+
+    drop(catalog);
+    drop(pool);
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn output_profiles_resolve_rotate_and_select_channels() {

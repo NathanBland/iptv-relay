@@ -2620,6 +2620,189 @@ impl CatalogRepository {
         }))
     }
 
+    /// Links automatic channels across provider accounts.
+    ///
+    /// The pass compares channels of different provider accounts with these
+    /// keys, in this order:
+    ///
+    /// 1. The same normalized tvg-id (method `tvg_id`, confidence 1.0).
+    /// 2. The same canonical name from `channel_aliases` (method `alias`,
+    ///    confidence 0.85).
+    /// 3. The same normalized channel name (method `name`, confidence 0.7).
+    ///
+    /// For each channel and each other provider account, the pass uses only
+    /// the best key that matches. When that key matches more than one channel
+    /// of the other account, each of those links goes to `review`. A key that
+    /// more than `MAX_LINK_GROUP` channels share is too general, and the pass
+    /// ignores it.
+    ///
+    /// The pass does not change a `manual` or a `rejected` link. It deletes
+    /// each `applied` or `review` link that no longer matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::Database`] when a query fails.
+    #[allow(clippy::too_many_lines)]
+    pub async fn reconcile_channel_links(&self) -> Result<ChannelLinkStats, PersistenceError> {
+        const MAX_LINK_GROUP: i64 = 32;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '300s'")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('channel_links', 0))")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(
+            r"
+            CREATE TEMP TABLE channel_link_matches ON COMMIT DROP AS
+            WITH named AS (
+                SELECT c.id AS channel_id,
+                       c.provider_account_id,
+                       c.canonical_key,
+                       normalize_channel_alias_key(c.name) AS name_key
+                FROM channels c
+                WHERE c.managed_by = 'automatic'
+                  AND c.provider_account_id IS NOT NULL
+            ), alias_keys AS (
+                SELECT normalize_channel_alias_key(ca.alias) AS name_key,
+                       min(normalize_channel_alias_key(ca.canonical_name)) AS canonical_key
+                FROM channel_aliases ca
+                GROUP BY 1
+                UNION ALL
+                SELECT DISTINCT
+                       normalize_channel_alias_key(ca.canonical_name),
+                       normalize_channel_alias_key(ca.canonical_name)
+                FROM channel_aliases ca
+            ), channel_alias AS (
+                SELECT n.channel_id, min(ak.canonical_key) AS canonical_key
+                FROM named n
+                JOIN alias_keys ak ON ak.name_key = n.name_key
+                WHERE n.name_key <> ''
+                GROUP BY n.channel_id
+            ), keys AS (
+                SELECT channel_id, provider_account_id, 1 AS method_rank,
+                       lower(btrim(canonical_key)) AS match_key
+                FROM named
+                WHERE canonical_key IS NOT NULL
+                  AND btrim(canonical_key) <> ''
+                  AND canonical_key NOT LIKE 'stream:%'
+                UNION ALL
+                SELECT n.channel_id, n.provider_account_id, 2, ca.canonical_key
+                FROM named n
+                JOIN channel_alias ca ON ca.channel_id = n.channel_id
+                WHERE ca.canonical_key <> ''
+                UNION ALL
+                SELECT channel_id, provider_account_id, 3, name_key
+                FROM named
+                WHERE name_key <> ''
+            ), usable_keys AS (
+                SELECT channel_id, provider_account_id, method_rank, match_key
+                FROM (
+                    SELECT keys.*,
+                           count(*) OVER (PARTITION BY method_rank, match_key) AS group_size
+                    FROM keys
+                ) counted
+                WHERE group_size <= $1
+            ), pairs AS (
+                SELECT a.channel_id,
+                       b.channel_id AS linked_channel_id,
+                       b.provider_account_id AS linked_provider_account_id,
+                       min(a.method_rank) AS method_rank
+                FROM usable_keys a
+                JOIN usable_keys b
+                  ON b.method_rank = a.method_rank
+                 AND b.match_key = a.match_key
+                 AND b.provider_account_id <> a.provider_account_id
+                GROUP BY a.channel_id, b.channel_id, b.provider_account_id
+            ), best AS (
+                SELECT pairs.*,
+                       min(method_rank) OVER (
+                           PARTITION BY channel_id, linked_provider_account_id
+                       ) AS best_rank
+                FROM pairs
+            ), chosen AS (
+                SELECT best.*,
+                       count(*) OVER (
+                           PARTITION BY channel_id, linked_provider_account_id
+                       ) AS candidates
+                FROM best
+                WHERE method_rank = best_rank
+            )
+            SELECT channel_id,
+                   linked_channel_id,
+                   CASE method_rank
+                       WHEN 1 THEN 'tvg_id'
+                       WHEN 2 THEN 'alias'
+                       ELSE 'name'
+                   END AS method,
+                   CASE method_rank
+                       WHEN 1 THEN 1.0
+                       WHEN 2 THEN 0.85
+                       ELSE 0.7
+                   END::real AS confidence,
+                   CASE WHEN candidates = 1 THEN 'applied' ELSE 'review' END AS review_status
+            FROM chosen
+            ",
+        )
+        .bind(MAX_LINK_GROUP)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            r"
+            INSERT INTO channel_links
+                (channel_id, linked_channel_id, method, confidence, review_status)
+            SELECT channel_id, linked_channel_id, method, confidence, review_status
+            FROM channel_link_matches
+            ON CONFLICT (channel_id, linked_channel_id) DO UPDATE SET
+                method = EXCLUDED.method,
+                confidence = EXCLUDED.confidence,
+                review_status = EXCLUDED.review_status,
+                updated_at = now()
+            WHERE channel_links.review_status IN ('applied', 'review')
+              AND (channel_links.method, channel_links.confidence, channel_links.review_status)
+                  IS DISTINCT FROM
+                  (EXCLUDED.method, EXCLUDED.confidence, EXCLUDED.review_status)
+            ",
+        )
+        .execute(&mut *transaction)
+        .await?;
+
+        let links_removed: i64 = sqlx::query(
+            r"
+            DELETE FROM channel_links cl
+            WHERE cl.review_status IN ('applied', 'review')
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM channel_link_matches m
+                  WHERE m.channel_id = cl.channel_id
+                    AND m.linked_channel_id = cl.linked_channel_id
+              )
+            ",
+        )
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+        .try_into()
+        .unwrap_or(i64::MAX);
+
+        let (links_applied, review_queued): (i64, i64) = sqlx::query_as(
+            r"
+            SELECT count(*) FILTER (WHERE review_status = 'applied'),
+                   count(*) FILTER (WHERE review_status = 'review')
+            FROM channel_links
+            ",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(ChannelLinkStats {
+            links_applied,
+            review_queued,
+            links_removed,
+        })
+    }
+
     /// Lists the links of one channel in playback order.
     ///
     /// The list includes links in review and operator unlinks.
@@ -4565,6 +4748,17 @@ impl CatalogRepository {
         .await?;
         Ok(rows)
     }
+}
+
+/// The result of one automatic channel link pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ChannelLinkStats {
+    /// Automatic links that the playback plan uses.
+    pub links_applied: i64,
+    /// Ambiguous automatic links that wait for an operator decision.
+    pub review_queued: i64,
+    /// Automatic links that no longer match and that the pass deleted.
+    pub links_removed: i64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]

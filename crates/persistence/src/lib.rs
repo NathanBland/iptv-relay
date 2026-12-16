@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 pub use catalog::{
     CatalogRepository, ChannelAliasRow, ChannelAliasStats, ChannelLinkDecision, ChannelLinkRow,
-    ChannelPage, ChannelPlaybackCandidateRow, ChannelPlaybackPlan, ChannelQuery, ChannelRow,
-    ChannelStreamCandidateRow, ChannelStreamSourceRow, CreateChannelAliasInput,
+    ChannelLinkStats, ChannelPage, ChannelPlaybackCandidateRow, ChannelPlaybackPlan, ChannelQuery,
+    ChannelRow, ChannelStreamCandidateRow, ChannelStreamSourceRow, CreateChannelAliasInput,
     CreateEventTemplate, CreateRecordingInput, CreateRecordingRuleInput, CreateStreamProfileInput,
     CreateUserInput, DEFAULT_RECONCILIATION_BATCH_SIZE, ENVIRONMENT_OUTPUT_PROFILE_ID,
     ENVIRONMENT_OUTPUT_PROFILE_NAME, EpgChannelSearchRow, EpgMappingPage, EpgMappingRow,

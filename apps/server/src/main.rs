@@ -18,8 +18,8 @@ use iptv_media::{
 #[cfg(test)]
 use iptv_persistence::NewJob;
 use iptv_persistence::{
-    CatalogRepository, DEFAULT_RECONCILIATION_BATCH_SIZE, Database, EpgMappingStats,
-    IngestCleanupRepository, JobRecord, JobRepository, MasterKey,
+    CatalogRepository, ChannelLinkStats, DEFAULT_RECONCILIATION_BATCH_SIZE, Database,
+    EpgMappingStats, IngestCleanupRepository, JobRecord, JobRepository, MasterKey,
     ProviderReconciliationFinalization, ProviderReconciliationPhase,
     ProviderReconciliationProgress, ProviderReconciliationUpdate, ReconcileStats, SourceKind,
     SourceRepository, StreamHealthUpdate, StreamProbeTargetRow,
@@ -1303,6 +1303,24 @@ async fn ingest_limits(catalog: &CatalogRepository, provider_id: Uuid) -> Ingest
 ///
 /// A scan error does not fail the refresh job. The published catalog and the
 /// guide mappings stay valid, and the next refresh scans again.
+/// Logs the result of an automatic channel link pass.
+///
+/// A link failure does not stop the refresh job. The next refresh tries the
+/// pass again.
+fn log_channel_link_result(result: Result<ChannelLinkStats, iptv_persistence::PersistenceError>) {
+    match result {
+        Ok(stats) => info!(
+            links_applied = stats.links_applied,
+            review_queued = stats.review_queued,
+            links_removed = stats.links_removed,
+            "channel link reconciliation completed"
+        ),
+        Err(error) => {
+            warn!(%error, "channel link reconciliation failed; the refresh job continues");
+        }
+    }
+}
+
 async fn refresh_event_guides_after_publication(catalog: &CatalogRepository) {
     let settings = catalog.event_scan_settings().await;
     match catalog
@@ -1434,6 +1452,7 @@ async fn run_provider_reconciliation_finalizer_job(
             // Only the finalizer that atomically published the catalog starts
             // EPG reconciliation. Partition workers never mutate guide rows.
             catalog.reconcile_epg_mappings().await?;
+            log_channel_link_result(catalog.reconcile_channel_links().await);
             refresh_event_guides_after_publication(catalog).await;
             jobs.complete_reconciliation_parent(
                 parent_job_id,
@@ -1475,6 +1494,7 @@ async fn run_provider_reconciliation_finalizer_job(
             )
             .await?;
             catalog.reconcile_epg_mappings().await?;
+            log_channel_link_result(catalog.reconcile_channel_links().await);
             refresh_event_guides_after_publication(catalog).await;
             jobs.complete_reconciliation_parent(
                 parent_job_id,
@@ -2512,6 +2532,13 @@ type EpgReconcileFuture<'a> = Pin<
 >;
 type EventReconcileFuture<'a> =
     Pin<Box<dyn Future<Output = Result<u64, iptv_persistence::PersistenceError>> + Send + 'a>>;
+type ChannelLinkReconcileFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<ChannelLinkStats, iptv_persistence::PersistenceError>>
+            + Send
+            + 'a,
+    >,
+>;
 
 trait PostRefreshCatalog {
     fn reconcile_provider_account_with_progress<'a>(
@@ -2522,6 +2549,9 @@ trait PostRefreshCatalog {
     ) -> ProviderReconcileFuture<'a>;
     fn reconcile_epg_mappings(&self) -> EpgReconcileFuture<'_>;
     fn scan_all_event_channels(&self) -> EventReconcileFuture<'_>;
+    fn reconcile_channel_links(&self) -> ChannelLinkReconcileFuture<'_> {
+        Box::pin(async { Ok(ChannelLinkStats::default()) })
+    }
 }
 
 impl PostRefreshCatalog for CatalogRepository {
@@ -2545,6 +2575,10 @@ impl PostRefreshCatalog for CatalogRepository {
 
     fn scan_all_event_channels(&self) -> EventReconcileFuture<'_> {
         Box::pin(async move { CatalogRepository::scan_all_event_channels(self).await })
+    }
+
+    fn reconcile_channel_links(&self) -> ChannelLinkReconcileFuture<'_> {
+        Box::pin(async move { CatalogRepository::reconcile_channel_links(self).await })
     }
 }
 
@@ -2575,6 +2609,7 @@ async fn run_post_refresh_catalog<C: PostRefreshCatalog>(
                 .map_err(|error| {
                     catalog_stage_error(source_id, "provider channel reconciliation", &error)
                 })?;
+            log_channel_link_result(catalog.reconcile_channel_links().await);
             checkpoint_reconciliation(
                 control,
                 result,
