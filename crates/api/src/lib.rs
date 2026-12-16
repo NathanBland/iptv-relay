@@ -7791,7 +7791,17 @@ fn database_source_spec(
         explicit => explicit,
     };
     let primary_is_hls = is_hls_stream_url(&primary_url);
-    let adapter_policy = adapter_policy_for_format(adapter_policy, primary_is_hls);
+    let mut alternates = Vec::with_capacity(plan.candidates.len().saturating_sub(1));
+    for candidate in plan.candidates.iter().skip(1) {
+        let url = decrypt_stream_url(state, candidate)?;
+        let hls = is_hls_stream_url(&url);
+        alternates.push((candidate, url, hls));
+    }
+    // The native adapter reads only MPEG-TS. When any stream of the plan is
+    // HLS, the session uses a process adapter, so it can move between the
+    // two formats.
+    let any_hls = primary_is_hls || alternates.iter().any(|(_, _, hls)| *hls);
+    let adapter_policy = adapter_policy_for_format(adapter_policy, any_hls);
     let primary_pool_id: Arc<str> = primary.provider_pool_id.to_string().into();
     let mut spec = HttpTsSourceSpec::new(
         HttpTsSessionKey::new(
@@ -7825,17 +7835,15 @@ fn database_source_spec(
             }
         }
     }
-    for candidate in plan.candidates.iter().skip(1) {
-        let url = decrypt_stream_url(state, candidate)?;
-        // One session reads one input format. An alternate in the other
-        // format cannot replace the primary stream.
-        if is_hls_stream_url(&url) != primary_is_hls {
-            continue;
-        }
-        spec.add_alternate(HttpTsEndpoint::for_provider(
-            candidate.provider_pool_id.to_string(),
-            url,
-        ));
+    for (candidate, url, hls) in alternates {
+        let mut endpoint =
+            HttpTsEndpoint::for_provider(candidate.provider_pool_id.to_string(), url);
+        endpoint.set_input_format(if hls {
+            BrokeredInputFormat::Hls(HlsBrokerConfig::default())
+        } else {
+            BrokeredInputFormat::DirectMpegTs
+        });
+        spec.add_alternate(endpoint);
     }
     Ok(spec)
 }
@@ -13919,7 +13927,7 @@ mod tests {
     }
 
     #[test]
-    fn hls_stream_urls_use_a_process_adapter_and_skip_other_formats() {
+    fn hls_stream_urls_use_a_process_adapter_and_keep_other_formats() {
         let app_state = state();
         for (url, hls) in [
             ("http://provider.test/live/index.m3u8", true),
@@ -13945,26 +13953,45 @@ mod tests {
         assert_eq!(spec.adapter_policy(), InputAdapterPolicy::Ffmpeg);
         let debug = format!("{spec:?}");
         assert!(debug.contains("process_input_format: Hls"), "{debug}");
-        assert!(debug.contains("alternate_count: 1"), "{debug}");
+        assert!(debug.contains("alternate_count: 2"), "{debug}");
+        // Each alternate keeps its own format, so the session can move
+        // between HLS and MPEG-TS.
+        let hls = BrokeredInputFormat::Hls(HlsBrokerConfig::default());
+        assert_eq!(
+            spec.endpoint_input_formats(),
+            vec![hls, hls, BrokeredInputFormat::DirectMpegTs]
+        );
 
         // An explicit process adapter stays as selected.
         plan.candidates[0].input_adapter = "vlc".to_owned();
         let spec = database_source_spec(&app_state, &plan, policy_with(&[])).unwrap();
         assert_eq!(spec.adapter_policy(), InputAdapterPolicy::Vlc);
 
-        // An MPEG-TS stream keeps the native adapter and skips HLS alternates.
+        // An MPEG-TS stream with an HLS alternate uses `FFmpeg` and keeps
+        // the alternate.
         let mut plan = single_candidate_plan("native-ts");
         let mut hls_alternate = playback_candidate(Uuid::from_u128(70), Uuid::now_v7(), 1);
         hls_alternate.stream_url = "http://provider.test/other/index.m3u8".to_owned();
         plan.candidates.push(hls_alternate);
         let spec = database_source_spec(&app_state, &plan, policy_with(&[])).unwrap();
-        assert_eq!(spec.adapter_policy(), InputAdapterPolicy::NativeTs);
+        assert_eq!(spec.adapter_policy(), InputAdapterPolicy::Ffmpeg);
         let debug = format!("{spec:?}");
         assert!(
             debug.contains("process_input_format: DirectMpegTs"),
             "{debug}"
         );
-        assert!(debug.contains("alternate_count: 0"), "{debug}");
+        assert!(debug.contains("alternate_count: 1"), "{debug}");
+        assert_eq!(
+            spec.endpoint_input_formats(),
+            vec![BrokeredInputFormat::DirectMpegTs, hls]
+        );
+
+        // An MPEG-TS plan without HLS keeps the native adapter.
+        let mut plan = single_candidate_plan("native-ts");
+        plan.candidates
+            .push(playback_candidate(Uuid::from_u128(80), Uuid::now_v7(), 1));
+        let spec = database_source_spec(&app_state, &plan, policy_with(&[])).unwrap();
+        assert_eq!(spec.adapter_policy(), InputAdapterPolicy::NativeTs);
     }
 
     #[test]

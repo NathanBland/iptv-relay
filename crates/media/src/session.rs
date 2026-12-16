@@ -135,6 +135,7 @@ pub struct HttpTsEndpoint {
     provider_pool_id: Option<Arc<str>>,
     url: Arc<str>,
     headers: HeaderMap,
+    input_format: Option<BrokeredInputFormat>,
 }
 
 impl fmt::Debug for HttpTsEndpoint {
@@ -151,6 +152,7 @@ impl fmt::Debug for HttpTsEndpoint {
                     .map(reqwest::header::HeaderName::as_str)
                     .collect::<Vec<_>>(),
             )
+            .field("input_format", &self.input_format)
             .finish()
     }
 }
@@ -161,6 +163,7 @@ impl HttpTsEndpoint {
             provider_pool_id: None,
             url: url.into(),
             headers: HeaderMap::new(),
+            input_format: None,
         }
     }
 
@@ -170,6 +173,7 @@ impl HttpTsEndpoint {
             provider_pool_id: Some(provider_pool_id.into()),
             url: url.into(),
             headers: HeaderMap::new(),
+            input_format: None,
         }
     }
 
@@ -177,6 +181,16 @@ impl HttpTsEndpoint {
     /// session diagnostic output.
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
         &mut self.headers
+    }
+
+    /// Sets the media format of this endpoint. An endpoint without a format
+    /// uses the process input format of its source.
+    pub fn set_input_format(&mut self, input_format: BrokeredInputFormat) {
+        self.input_format = Some(input_format);
+    }
+
+    fn effective_input_format(&self, default: BrokeredInputFormat) -> BrokeredInputFormat {
+        self.input_format.unwrap_or(default)
     }
 
     fn effective_pool_id<'a>(&'a self, default: &'a Arc<str>) -> &'a Arc<str> {
@@ -318,6 +332,14 @@ impl HttpTsSourceSpec {
     /// Returns the recovery policy of this source.
     pub fn recovery_policy(&self) -> RecoveryPolicy {
         self.recovery
+    }
+
+    /// Returns the media format of each endpoint, primary first.
+    pub fn endpoint_input_formats(&self) -> Vec<BrokeredInputFormat> {
+        self.endpoints
+            .iter()
+            .map(|endpoint| endpoint.effective_input_format(self.process_input_format))
+            .collect()
     }
 }
 
@@ -765,15 +787,14 @@ async fn start_http_ts_session(
     );
     diagnostics.set_state(SessionState::Reserving);
     let input = source.adapter_policy.selected_adapter();
+    let groups = endpoint_pool_groups(&source);
     if matches!(input, SessionInputAdapter::NativeTs)
-        && !matches!(
-            source.process_input_format,
-            BrokeredInputFormat::DirectMpegTs
-        )
+        && groups
+            .iter()
+            .any(|group| !matches!(group.input_format, BrokeredInputFormat::DirectMpegTs))
     {
         return Err(SessionStartError::ProcessInputRequiresProcessAdapter);
     }
-    let groups = endpoint_pool_groups(&source);
     let deadline = Instant::now() + source.startup_timeout;
     let ring = MpegTsRing::new(source.ring);
     let mut upstream_error: Option<SessionStartError> = None;
@@ -815,7 +836,10 @@ async fn start_http_ts_session(
                     providers,
                     source,
                     lease,
-                    opened,
+                    OpenedGroup {
+                        input: opened,
+                        index: number,
+                    },
                     ring,
                     diagnostics,
                 ));
@@ -859,7 +883,10 @@ async fn start_http_ts_session(
         providers,
         source,
         lease,
-        opened,
+        OpenedGroup {
+            input: opened,
+            index: 0,
+        },
         ring,
         diagnostics,
     ))
@@ -913,23 +940,29 @@ fn set_base_server(diagnostics: &SessionDiagnostics, url: &str) {
 /// The endpoints of one provider pool, in plan order.
 struct PoolGroup {
     pool_id: Arc<str>,
+    input_format: BrokeredInputFormat,
     indexes: Vec<usize>,
 }
 
-/// Groups the endpoint indexes by provider pool.
+/// Groups the endpoint indexes by provider pool and media format.
 ///
-/// The groups keep the order in which each pool first appears. The first
-/// group holds the primary endpoint.
+/// The groups keep the order in which each pool and format first appears.
+/// The first group holds the primary endpoint.
 fn endpoint_pool_groups(source: &HttpTsSourceSpec) -> Vec<PoolGroup> {
     let default = &source.key.provider_pool_id;
     let mut groups: Vec<PoolGroup> = Vec::new();
     for (index, endpoint) in source.endpoints.iter().enumerate() {
         let pool_id = endpoint.effective_pool_id(default);
-        if let Some(group) = groups.iter_mut().find(|group| &group.pool_id == pool_id) {
+        let input_format = endpoint.effective_input_format(source.process_input_format);
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| &group.pool_id == pool_id && group.input_format == input_format)
+        {
             group.indexes.push(index);
         } else {
             groups.push(PoolGroup {
                 pool_id: Arc::clone(pool_id),
+                input_format,
                 indexes: vec![index],
             });
         }
@@ -960,7 +993,6 @@ enum OpenedInput {
     Process {
         adapter: ProcessAdapterKind,
         process: BrokeredProcessInputSession,
-        endpoint: CredentialBrokerEndpoint,
     },
 }
 
@@ -983,6 +1015,23 @@ async fn open_pool_group_input(
         SessionInputAdapter::Ffmpeg => ProcessAdapterKind::Ffmpeg,
         SessionInputAdapter::Vlc => ProcessAdapterKind::Vlc,
     };
+    let process = process_adapter
+        .start_brokered_into(
+            client.clone(),
+            group_broker_endpoint(source, group),
+            group.input_format,
+            ring.clone(),
+        )
+        .await
+        .map_err(|_| SessionStartError::Process { adapter: input })?;
+    Ok(OpenedInput::Process {
+        adapter: process_adapter,
+        process,
+    })
+}
+
+/// Builds the broker endpoint that holds the URLs of one pool group.
+fn group_broker_endpoint(source: &HttpTsSourceSpec, group: &PoolGroup) -> CredentialBrokerEndpoint {
     let primary = &source.endpoints[group.indexes[0]];
     let mut endpoint = crate::CredentialBrokerEndpoint::new(Arc::clone(&primary.url));
     *endpoint.headers_mut() = primary.headers.clone();
@@ -991,20 +1040,13 @@ async fn open_pool_group_input(
         let alternate = &source.endpoints[index];
         endpoint.add_alternate(Arc::clone(&alternate.url), alternate.headers.clone());
     }
-    let process = process_adapter
-        .start_brokered_into(
-            client.clone(),
-            endpoint.clone(),
-            source.process_input_format,
-            ring.clone(),
-        )
-        .await
-        .map_err(|_| SessionStartError::Process { adapter: input })?;
-    Ok(OpenedInput::Process {
-        adapter: process_adapter,
-        process,
-        endpoint,
-    })
+    endpoint
+}
+
+/// The input that startup opened, and the index of its pool group.
+struct OpenedGroup {
+    input: OpenedInput,
+    index: usize,
 }
 
 fn finish_http_ts_session(
@@ -1012,12 +1054,12 @@ fn finish_http_ts_session(
     providers: Arc<DashMap<Arc<str>, ProviderSlotBroker>>,
     source: HttpTsSourceSpec,
     lease: SlotLease,
-    opened: OpenedInput,
+    opened: OpenedGroup,
     ring: MpegTsRing,
     diagnostics: Arc<SessionDiagnostics>,
 ) -> HttpTsSession {
     let lease_id = lease.lease_id();
-    match opened {
+    match opened.input {
         OpenedInput::Native { response, opened } => start_native_http_ts_session(
             client,
             providers,
@@ -1031,19 +1073,16 @@ fn finish_http_ts_session(
             },
             diagnostics,
         ),
-        OpenedInput::Process {
-            adapter,
-            process,
-            endpoint,
-        } => start_process_http_ts_session(
+        OpenedInput::Process { adapter, process } => start_process_http_ts_session(
             client,
+            providers,
             source,
             ProcessStart {
                 lease,
                 lease_id,
                 adapter,
                 process,
-                endpoint,
+                group: opened.index,
                 ring,
             },
             diagnostics,
@@ -1064,7 +1103,7 @@ struct ProcessStart {
     lease_id: u64,
     adapter: ProcessAdapterKind,
     process: BrokeredProcessInputSession,
-    endpoint: CredentialBrokerEndpoint,
+    group: usize,
     ring: MpegTsRing,
 }
 
@@ -1127,6 +1166,7 @@ fn start_native_http_ts_session(
 
 fn start_process_http_ts_session(
     client: Client,
+    providers: Arc<DashMap<Arc<str>, ProviderSlotBroker>>,
     source: HttpTsSourceSpec,
     start: ProcessStart,
     diagnostics: Arc<SessionDiagnostics>,
@@ -1136,9 +1176,18 @@ fn start_process_http_ts_session(
         lease_id,
         adapter: process_adapter,
         process,
-        endpoint,
+        group,
         ring,
     } = start;
+    let groups = endpoint_pool_groups(&source)
+        .iter()
+        .map(|pool_group| ProcessGroup {
+            pool_id: Arc::clone(&pool_group.pool_id),
+            endpoint: group_broker_endpoint(&source, pool_group),
+            input_format: pool_group.input_format,
+            base_url: Arc::clone(&source.endpoints[pool_group.indexes[0]].url),
+        })
+        .collect();
     diagnostics.set_state(SessionState::Priming);
     monitor_process_input(ring.clone(), Arc::clone(&diagnostics));
     let process_id = Arc::new(AtomicU32::new(process.process_id().unwrap_or(0)));
@@ -1148,14 +1197,19 @@ fn start_process_http_ts_session(
         ProcessRestartContext {
             adapter: process_adapter,
             client,
-            endpoint,
-            input_format: source.process_input_format,
+            providers,
+            allocation_key: source.key.allocation_key(),
+            groups,
+            active: std::sync::Mutex::new(ActiveProcessGroup {
+                index: group,
+                lease,
+            }),
+            move_on: std::sync::atomic::AtomicBool::new(false),
             ring: ring.clone(),
             diagnostics: Arc::clone(&diagnostics),
             recovery: source.recovery,
             process_id: Arc::clone(&process_id),
         },
-        lease,
         shutdown_rx,
     ));
 
@@ -1226,12 +1280,32 @@ impl RestartingProcessInput {
 struct ProcessRestartContext {
     adapter: ProcessAdapterKind,
     client: Client,
-    endpoint: CredentialBrokerEndpoint,
-    input_format: BrokeredInputFormat,
+    providers: Arc<DashMap<Arc<str>, ProviderSlotBroker>>,
+    allocation_key: Arc<str>,
+    /// The pool groups of the source, in plan order.
+    groups: Vec<ProcessGroup>,
+    /// The group that the process reads now, and the slot of its pool.
+    active: std::sync::Mutex<ActiveProcessGroup>,
+    /// True when the last process of the active group ended quickly. The
+    /// next restart then tries the other groups first.
+    move_on: std::sync::atomic::AtomicBool,
     ring: MpegTsRing,
     diagnostics: Arc<SessionDiagnostics>,
     recovery: RecoveryPolicy,
     process_id: Arc<AtomicU32>,
+}
+
+/// The URLs of one provider pool in one media format.
+struct ProcessGroup {
+    pool_id: Arc<str>,
+    endpoint: CredentialBrokerEndpoint,
+    input_format: BrokeredInputFormat,
+    base_url: Arc<str>,
+}
+
+struct ActiveProcessGroup {
+    index: usize,
+    lease: SlotLease,
 }
 
 /// The longest wait between two process restart attempts.
@@ -1277,7 +1351,6 @@ fn quick_exit_restart_delay(quick_exits: u32) -> Duration {
 async fn supervise_process_input(
     mut process: BrokeredProcessInputSession,
     context: ProcessRestartContext,
-    lease: SlotLease,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let mut window_deadline: Option<Instant> = None;
@@ -1323,6 +1396,9 @@ async fn supervise_process_input(
         }
         if started.elapsed() < PROCESS_QUICK_EXIT_RUNTIME {
             quick_exits = quick_exits.saturating_add(1);
+            // A process starts before it connects to the provider, so a
+            // quick exit is the sign of a stream that does not play.
+            context.move_on.store(true, Ordering::Relaxed);
         } else {
             quick_exits = 0;
         }
@@ -1342,7 +1418,8 @@ async fn supervise_process_input(
         started = Instant::now();
     }
     context.process_id.store(0, Ordering::Relaxed);
-    drop(lease);
+    // The context holds the provider slot. Dropping it releases the slot.
+    drop(context);
 }
 
 /// How the wait for viewers to read the old generation ended.
@@ -1630,20 +1707,92 @@ async fn start_replacement_process(
             attempts = diagnostics.reconnect_attempts(),
             "media session process restart attempt"
         );
+        if let Some(process) = start_process_on_any_group(context, &staging).await {
+            return Some(process);
+        }
+    }
+}
+
+/// Starts a process on the active pool group, then on the other groups in
+/// plan order. After a quick exit, the other groups come first and the
+/// active group comes last.
+///
+/// A group of another pool needs a free slot in that pool. A full pool is
+/// skipped. When a process starts on another group, the session moves its
+/// provider slot to the pool of that group.
+async fn start_process_on_any_group(
+    context: &ProcessRestartContext,
+    staging: &MpegTsRing,
+) -> Option<BrokeredProcessInputSession> {
+    let diagnostics = &context.diagnostics;
+    let (current, current_pool) = {
+        let active = context.active.lock().expect("process group lock");
+        (active.index, Arc::<str>::from(active.lease.pool_id()))
+    };
+    let count = context.groups.len();
+    let order: Vec<usize> = if context.move_on.load(Ordering::Relaxed) {
+        (1..=count)
+            .map(|offset| (current + offset) % count)
+            .collect()
+    } else {
+        std::iter::once(current)
+            .chain((0..count).filter(|&index| index != current))
+            .collect()
+    };
+    for index in order {
+        let group = &context.groups[index];
+        let new_lease = if group.pool_id == current_pool {
+            None
+        } else {
+            let Some(broker) = context
+                .providers
+                .get(&group.pool_id)
+                .map(|broker| broker.clone())
+            else {
+                continue;
+            };
+            let Ok(lease) = broker.try_acquire(Arc::clone(&context.allocation_key)) else {
+                debug!(
+                    provider_pool_id = %group.pool_id,
+                    "media session skips a full provider pool during process recovery"
+                );
+                continue;
+            };
+            Some(lease)
+        };
         match context
             .adapter
             .start_brokered_into(
                 context.client.clone(),
-                context.endpoint.clone(),
-                context.input_format,
+                group.endpoint.clone(),
+                group.input_format,
                 staging.clone(),
             )
             .await
         {
-            Ok(process) => return Some(process),
+            Ok(process) => {
+                context.move_on.store(false, Ordering::Relaxed);
+                if index != current {
+                    let mut active = context.active.lock().expect("process group lock");
+                    active.index = index;
+                    if let Some(lease) = new_lease {
+                        active.lease = lease;
+                    }
+                    drop(active);
+                    set_base_server(diagnostics, &group.base_url);
+                    info!(
+                        provider_pool_id = %group.pool_id,
+                        source_id = %diagnostics.key().source_id,
+                        hls_input = matches!(group.input_format, BrokeredInputFormat::Hls(_)),
+                        "media session moved the process input to an alternate provider stream"
+                    );
+                }
+                return Some(process);
+            }
             Err(_) => diagnostics.record_failure(SessionFailureKind::Http),
         }
     }
+    None
 }
 
 /// Closes the ring of a process input whose recovery window ended.
@@ -6162,6 +6311,256 @@ mod tests {
                 .active_sessions,
             1,
             "a restart must keep the one provider slot"
+        );
+
+        reader.abort();
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn ended_process_input_moves_to_an_hls_stream_of_another_pool() {
+        use std::collections::HashMap;
+
+        use axum::{
+            Router,
+            body::Body,
+            extract::{Path, State},
+            http::{HeaderValue, StatusCode, header},
+            response::{IntoResponse, Response},
+            routing::get,
+        };
+        use tokio::{net::TcpListener, time::timeout};
+
+        #[derive(Clone)]
+        struct UpstreamState {
+            requests: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+            fixture: Arc<Vec<u8>>,
+        }
+
+        // Pool A serves finite MPEG-TS one time and then refuses requests.
+        // Pool B serves the same channel as HLS.
+        async fn upstream(
+            State(state): State<UpstreamState>,
+            Path(path): Path<String>,
+        ) -> Response {
+            let hits = {
+                let mut requests = state.requests.lock().unwrap();
+                let hits = requests.entry(path.clone()).or_default();
+                *hits += 1;
+                *hits
+            };
+            match path.as_str() {
+                "a/live.ts" if hits == 1 => {
+                    Response::new(Body::from(state.fixture.as_ref().clone()))
+                }
+                "b/master.m3u8" => {
+                    let mut response = Response::new(Body::from(
+                        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1,Segment\nsegment.ts\n#EXT-X-ENDLIST\n",
+                    ));
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/vnd.apple.mpegurl"),
+                    );
+                    response
+                }
+                "b/segment.ts" => Response::new(Body::from(state.fixture.as_ref().clone())),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let state = UpstreamState {
+            requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            fixture: Arc::new(fixed_adapter_fixture()),
+        };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/{*path}", get(upstream))
+                    .with_state(server_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let manager = HttpTsSessionManager::new(Client::new());
+        manager.configure_provider(ProviderSpec::new("pool-a", 1));
+        manager.configure_provider(ProviderSpec::new("pool-b", 1));
+        let mut source = HttpTsSourceSpec::new(
+            HttpTsSessionKey::new("pool-a", "mixed-format-channel", 1),
+            format!("http://{address}/a/live.ts"),
+            MpegTsRingConfig::new(64, 0).unwrap(),
+        );
+        source.set_adapter_policy(InputAdapterPolicy::Ffmpeg);
+        let mut hls =
+            HttpTsEndpoint::for_provider("pool-b", format!("http://{address}/b/master.m3u8"));
+        hls.set_input_format(BrokeredInputFormat::Hls(crate::HlsBrokerConfig::default()));
+        source.add_alternate(hls);
+        let viewer = manager.open(source).await.unwrap();
+        let mut stream = viewer.into_byte_stream();
+        let reader = tokio::spawn(async move { while stream.next().await.is_some() {} });
+
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let moved = manager
+                    .provider_snapshot("pool-b")
+                    .is_some_and(|snapshot| snapshot.active_sessions == 1);
+                let snapshot = manager
+                    .list_snapshots()
+                    .into_iter()
+                    .next()
+                    .expect("the session must stay registered while a viewer remains");
+                if moved
+                    && snapshot.ring.generation >= 1
+                    && snapshot.ring.next_sequence > 0
+                    && snapshot.ring.closed.is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "an ended MPEG-TS input must move to the HLS stream of the other pool; requests={:?}, sessions={:?}",
+                state.requests.lock().unwrap(),
+                manager.list_snapshots(),
+            )
+        });
+        assert_eq!(
+            manager.provider_snapshot("pool-a").unwrap().active_sessions,
+            0,
+            "the move must release the slot of the first pool"
+        );
+        {
+            let requests = state.requests.lock().unwrap();
+            assert!(requests.get("b/master.m3u8").is_some_and(|hits| *hits >= 1));
+            assert!(requests.get("b/segment.ts").is_some_and(|hits| *hits >= 1));
+        }
+
+        reader.abort();
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn full_pools_are_skipped_during_process_recovery() {
+        use axum::{
+            Router,
+            body::Body,
+            extract::State,
+            http::StatusCode,
+            response::{IntoResponse, Response},
+            routing::get,
+        };
+        use tokio::{net::TcpListener, time::timeout};
+
+        #[derive(Clone)]
+        struct UpstreamState {
+            primary: Arc<AtomicUsize>,
+            alternate: Arc<AtomicUsize>,
+            fixture: Arc<Vec<u8>>,
+        }
+
+        async fn primary(State(state): State<UpstreamState>) -> Response {
+            if state.primary.fetch_add(1, Ordering::SeqCst) == 0 {
+                Response::new(Body::from(state.fixture.as_ref().clone()))
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
+
+        async fn alternate(State(state): State<UpstreamState>) -> Response {
+            state.alternate.fetch_add(1, Ordering::SeqCst);
+            Response::new(Body::from(state.fixture.as_ref().clone()))
+        }
+
+        let state = UpstreamState {
+            primary: Arc::new(AtomicUsize::new(0)),
+            alternate: Arc::new(AtomicUsize::new(0)),
+            fixture: Arc::new(fixed_adapter_fixture()),
+        };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/a.ts", get(primary))
+                    .route("/b.ts", get(alternate))
+                    .with_state(server_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let manager = HttpTsSessionManager::new(Client::new());
+        manager.configure_provider(ProviderSpec::new("pool-a", 1));
+        manager.configure_provider(ProviderSpec::new("pool-b", 1));
+        // Another session holds the only slot of pool B.
+        let occupier = manager
+            .inner
+            .providers
+            .get("pool-b")
+            .map(|broker| broker.clone())
+            .unwrap()
+            .try_acquire("occupier")
+            .unwrap();
+        let mut source = HttpTsSourceSpec::new(
+            HttpTsSessionKey::new("pool-a", "full-alternate-channel", 1),
+            format!("http://{address}/a.ts"),
+            MpegTsRingConfig::new(64, 0).unwrap(),
+        );
+        source.set_adapter_policy(InputAdapterPolicy::Ffmpeg);
+        source.add_alternate(HttpTsEndpoint::for_provider(
+            "pool-b",
+            format!("http://{address}/b.ts"),
+        ));
+        let viewer = manager.open(source).await.unwrap();
+        let mut stream = viewer.into_byte_stream();
+        let reader = tokio::spawn(async move { while stream.next().await.is_some() {} });
+
+        // While pool B is full, recovery sends no request to it.
+        timeout(Duration::from_secs(20), async {
+            while state.primary.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("recovery must retry the primary pool");
+        assert_eq!(state.alternate.load(Ordering::SeqCst), 0);
+
+        // When pool B has a free slot, recovery moves to it.
+        drop(occupier);
+        timeout(Duration::from_secs(20), async {
+            while state.alternate.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("recovery must use the alternate pool after it has a free slot");
+        timeout(Duration::from_secs(5), async {
+            while manager.provider_snapshot("pool-a").unwrap().active_sessions != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the move must release the slot of pool A");
+        assert_eq!(
+            manager.provider_snapshot("pool-b").unwrap().active_sessions,
+            1
         );
 
         reader.abort();
