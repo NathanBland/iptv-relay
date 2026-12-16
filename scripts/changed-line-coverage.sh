@@ -94,6 +94,11 @@ is_production_file() {
     */playwright.config.ts|*/vitest.config.ts|*/vite.config.ts)
       return 1
       ;;
+    # The web coverage report excludes this type-only file. See
+    # apps/web/vitest.config.ts.
+    apps/web/src/lib/api/types.ts)
+      return 1
+      ;;
   esac
 
   return 0
