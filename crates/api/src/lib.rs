@@ -13847,6 +13847,8 @@ mod tests {
             bitrate_kbps: Some(8_000),
             measured_peak_kbps: None,
             measured_burst_ms: None,
+            stream_channel_id: Uuid::from_u128(1),
+            link_order: 0,
         }
     }
 

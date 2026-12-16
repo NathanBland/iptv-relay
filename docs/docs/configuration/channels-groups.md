@@ -26,6 +26,34 @@ curl -X PATCH http://localhost:8080/api/v1/channels/{channel_id}/enabled \
 
 The playlist and XMLTV endpoints include selected channels where `enabled = true`.
 
+## Channel links
+
+A channel link connects two channels with the same programming. Each channel can come from a different provider. Examples in this section use the made-up channel `Network One` from `Provider A` and `Provider B`.
+
+The relay keeps links in the `channel_links` table. Provider reconciliation does not change this table. When reconciliation deletes a channel, the relay also deletes the links of that channel.
+
+### Playback order
+
+When a viewer opens a channel, the playback plan contains these streams:
+
+1. The streams of the channel.
+2. The streams of each linked channel, in link position order.
+
+The relay puts dead streams last. A stream appears in the plan only one time.
+
+A linked channel can be disabled. Its streams stay in the plan as fallbacks. A disabled channel does not appear in the lineup. The channel that the viewer opens keeps its own EPG mapping.
+
+### Review status
+
+Each link has one of these review status values:
+
+| Value | Playback | Meaning |
+|-------|----------|---------|
+| `applied` | Yes | An automatic match. |
+| `review` | No | An ambiguous automatic match. An operator must decide. |
+| `manual` | Yes | An operator link. Automatic linking does not change it. |
+| `rejected` | No | An operator unlink. Automatic linking does not restore it. |
+
 ## Groups
 
 List groups with channel counts:
