@@ -2690,6 +2690,10 @@
       },
       "SessionResponse": {
         "properties": {
+          "activeProviderPoolId": {
+            "description": "The provider pool that serves the session now. It differs from\n`providerPoolId` after the session moves to another provider.",
+            "type": "string"
+          },
           "adapter": {
             "type": "string"
           },
@@ -2849,6 +2853,7 @@
           "providerPoolId",
           "sourceId",
           "adapter",
+          "activeProviderPoolId",
           "configuredGeneration",
           "upstreamGeneration",
           "state",

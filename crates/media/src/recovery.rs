@@ -148,6 +148,9 @@ pub struct HttpTsSessionSnapshot {
     pub channel_name: Option<String>,
     pub adapter: Option<SessionInputAdapter>,
     pub base_server: Option<String>,
+    /// The provider pool that serves the session now. It differs from the key
+    /// pool after the session moves to a stream of another provider.
+    pub active_provider_pool_id: Option<String>,
     pub state: SessionState,
     pub viewer_count: usize,
     pub upstream_generation: u64,
@@ -173,6 +176,7 @@ pub(crate) struct SessionDiagnostics {
     channel_name: Option<Arc<str>>,
     adapter: Mutex<Option<SessionInputAdapter>>,
     base_server: Mutex<Option<String>>,
+    active_provider_pool_id: Mutex<Option<Arc<str>>>,
     inner: Mutex<DiagnosticsState>,
 }
 
@@ -205,6 +209,7 @@ impl SessionDiagnostics {
             channel_name,
             adapter: Mutex::new(None),
             base_server: Mutex::new(None),
+            active_provider_pool_id: Mutex::new(None),
             inner: Mutex::new(DiagnosticsState {
                 state: SessionState::Idle,
                 next_viewer_id: 1,
@@ -240,6 +245,10 @@ impl SessionDiagnostics {
 
     pub(crate) fn set_base_server(&self, value: impl Into<String>) {
         *self.base_server.lock() = Some(value.into());
+    }
+
+    pub(crate) fn set_active_provider_pool(&self, pool_id: &Arc<str>) {
+        *self.active_provider_pool_id.lock() = Some(Arc::clone(pool_id));
     }
 
     pub(crate) fn adapter(&self) -> Option<SessionInputAdapter> {
@@ -359,6 +368,11 @@ impl SessionDiagnostics {
             channel_name: self.channel_name.as_deref().map(str::to_owned),
             adapter: *self.adapter.lock(),
             base_server: self.base_server.lock().clone(),
+            active_provider_pool_id: self
+                .active_provider_pool_id
+                .lock()
+                .as_deref()
+                .map(str::to_owned),
             state: inner.state,
             viewer_count: inner.viewers.len(),
             upstream_generation: inner.upstream_generation,

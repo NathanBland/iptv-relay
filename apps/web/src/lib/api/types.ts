@@ -555,6 +555,8 @@ export interface Session {
   channelName?: string | null
   adapter: 'native-ts' | 'ffmpeg' | 'vlc' | 'unknown'
   baseServer?: string | null
+  /** The provider pool that serves the session now. */
+  activeProviderPoolId?: string
   configuredGeneration: number
   upstreamGeneration: number
   state: SessionState

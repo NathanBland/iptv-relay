@@ -774,7 +774,11 @@ async fn start_http_ts_session(
     // share the existing session before this initializer runs.
     rotate_primary_pool_endpoints(&mut source, &providers);
     let diagnostics = SessionDiagnostics::new(source.key.clone(), source.channel_name.clone());
-    set_base_server(&diagnostics, &source.endpoints[0].url);
+    set_active_endpoint(
+        &diagnostics,
+        source.endpoints[0].effective_pool_id(&source.key.provider_pool_id),
+        &source.endpoints[0].url,
+    );
     let selected_adapter = source.adapter_policy.selected_adapter();
     diagnostics.set_adapter(selected_adapter);
     info!(
@@ -825,7 +829,11 @@ async fn start_http_ts_session(
         {
             Ok(opened) => {
                 if number > 0 {
-                    set_base_server(&diagnostics, &source.endpoints[group.indexes[0]].url);
+                    set_active_endpoint(
+                        &diagnostics,
+                        &group.pool_id,
+                        &source.endpoints[group.indexes[0]].url,
+                    );
                     info!(
                         provider_pool_id = %group.pool_id,
                         "media session opened the stream on an alternate provider pool"
@@ -920,6 +928,12 @@ fn rotate_primary_pool_endpoints(
     for (&index, endpoint) in primary.indexes.iter().zip(rotated) {
         source.endpoints[index] = endpoint;
     }
+}
+
+/// Records the provider pool and the base server of the active endpoint.
+fn set_active_endpoint(diagnostics: &SessionDiagnostics, pool_id: &Arc<str>, url: &str) {
+    diagnostics.set_active_provider_pool(pool_id);
+    set_base_server(diagnostics, url);
 }
 
 /// Records the scheme, host and port of `url` as the session base server.
@@ -1124,7 +1138,11 @@ fn start_native_http_ts_session(
     if opened != 0 {
         let endpoint = source.endpoints.remove(opened);
         source.endpoints.insert(0, endpoint);
-        set_base_server(&diagnostics, &source.endpoints[0].url);
+        set_active_endpoint(
+            &diagnostics,
+            source.endpoints[0].effective_pool_id(&source.key.provider_pool_id),
+            &source.endpoints[0].url,
+        );
     }
     let endpoints = source
         .endpoints
@@ -1779,7 +1797,7 @@ async fn start_process_on_any_group(
                         active.lease = lease;
                     }
                     drop(active);
-                    set_base_server(diagnostics, &group.base_url);
+                    set_active_endpoint(diagnostics, &group.pool_id, &group.base_url);
                     info!(
                         provider_pool_id = %group.pool_id,
                         source_id = %diagnostics.key().source_id,
@@ -6418,6 +6436,7 @@ mod tests {
                     .next()
                     .expect("the session must stay registered while a viewer remains");
                 if moved
+                    && snapshot.active_provider_pool_id.as_deref() == Some("pool-b")
                     && snapshot.ring.generation >= 1
                     && snapshot.ring.next_sequence > 0
                     && snapshot.ring.closed.is_none()

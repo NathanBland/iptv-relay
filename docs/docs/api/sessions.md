@@ -24,6 +24,8 @@ The response lists active media sessions with viewer counts and upstream details
 Each session includes `channelName` when the gateway knows the catalog name.
 The `sourceId` and `configuredGeneration` fields identify the session instance.
 
+The `providerPoolId` field shows the provider pool that started the session. The `activeProviderPoolId` field shows the provider pool that serves the session now. These values are different after the session moves to a stream of another provider. The `baseServer` field shows the server of the active stream. Refer to [provider failover during playback](../configuration/sources.md#provider-failover-during-playback).
+
 ## Terminate a session
 
 If a viewer no longer releases a stream, terminate the session with its provider pool, source ID, and configured generation:

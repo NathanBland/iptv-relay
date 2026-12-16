@@ -810,6 +810,9 @@ struct SessionResponse {
     channel_name: Option<String>,
     adapter: String,
     base_server: Option<String>,
+    /// The provider pool that serves the session now. It differs from
+    /// `providerPoolId` after the session moves to another provider.
+    active_provider_pool_id: String,
     configured_generation: u64,
     upstream_generation: u64,
     state: String,
@@ -6500,6 +6503,10 @@ fn session_response(
             .map_or("unknown", session_adapter_name)
             .to_owned(),
         base_server: snapshot.base_server.clone(),
+        active_provider_pool_id: snapshot
+            .active_provider_pool_id
+            .clone()
+            .unwrap_or_else(|| snapshot.key.provider_pool_id.to_string()),
         configured_generation: snapshot.key.generation,
         upstream_generation: snapshot.upstream_generation,
         state: session_state_name(snapshot.state).to_owned(),
@@ -10878,6 +10885,7 @@ mod tests {
     ) -> HttpTsSessionSnapshot {
         HttpTsSessionSnapshot {
             base_server: None,
+            active_provider_pool_id: Some("pool-b".to_owned()),
             key: HttpTsSessionKey::new("provider-private-id", "source-safe-id", 7),
             channel_name: Some("Channel".to_owned()),
             adapter: Some(iptv_media::SessionInputAdapter::Vlc),
@@ -11783,6 +11791,7 @@ mod tests {
         );
         let json = serde_json::to_value(response).unwrap();
         assert_eq!(json["providerPoolId"], "provider-private-id");
+        assert_eq!(json["activeProviderPoolId"], "pool-b");
         assert_eq!(json["sourceId"], "source-safe-id");
         assert_eq!(json["channelName"], "Channel");
         assert_eq!(json["configuredGeneration"], 7);
@@ -11794,8 +11803,14 @@ mod tests {
         assert_eq!(json["lastFailure"], "http");
         assert!(json.get("endpoint").is_none());
 
-        let without_pool = session_response(&sample_session(SessionState::Idle, None), None);
+        let mut idle = sample_session(SessionState::Idle, None);
+        idle.active_provider_pool_id = None;
+        let without_pool = session_response(&idle, None);
         assert_eq!(without_pool.provider_capacity, 0);
+        assert_eq!(
+            without_pool.active_provider_pool_id,
+            without_pool.provider_pool_id
+        );
         assert!(without_pool.last_failure.is_none());
     }
 
@@ -15779,6 +15794,7 @@ mod tests {
         assert_serializes(SessionResponse {
             lead_seconds: vec![1.5],
             base_server: None,
+            active_provider_pool_id: "pool".to_owned(),
             provider_pool_id: "pool".to_owned(),
             source_id: "source".to_owned(),
             channel_name: Some("Channel".to_owned()),
