@@ -14,7 +14,7 @@ use iptv_persistence::{
     ProviderReconciliationFinalization, ProviderReconciliationPhase,
     ProviderReconciliationProgress, ProviderReconciliationUpdate, SourceKind,
     SourceRefreshScheduleResult, SourceRepository, SourceUpdate, StreamHealthUpdate,
-    UpdateUserInput, compile_template_regex,
+    StreamMediaProfileRow, UpdateUserInput, compile_template_regex,
 };
 use jiff::SignedDuration;
 use serde_json::{Value, json};
@@ -8847,6 +8847,116 @@ async fn migration_run_updates_the_checksum_of_a_rewritten_migration() {
         .await
         .unwrap();
     assert!(database.migrate().await.is_err());
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+async fn stream_media_profile_survives_a_new_provider_stream_id() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let catalog = CatalogRepository::new(pool.clone());
+    let (_, _, stream_id) = insert_probe_stream(&pool, uuid::Uuid::now_v7()).await;
+    let hevc = StreamMediaProfileRow {
+        video_codec: Some("h265".to_owned()),
+        video_width: Some(1_920),
+        video_height: Some(1_080),
+        video_fps: Some(59.94),
+        video_bit_depth: Some(10),
+        audio_codec: Some("aac".to_owned()),
+        audio_channels: Some(2),
+        audio_sample_rate: Some(48_000),
+    };
+    let missing = uuid::Uuid::now_v7();
+    let empty = StreamMediaProfileRow::default();
+    for (id, profile, stored) in [
+        (stream_id, &hevc, true),
+        (missing, &hevc, false),
+        (stream_id, &empty, false),
+    ] {
+        let result = catalog.record_stream_media_profile(id, profile).await;
+        assert_eq!(result.unwrap(), stored);
+    }
+    assert!(
+        catalog
+            .stream_media_profile(missing)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A provider refresh replaces the stream row but keeps the stable key.
+    let refreshed_id = uuid::Uuid::now_v7();
+    sqlx::query("UPDATE provider_streams SET id = $2 WHERE id = $1")
+        .bind(stream_id)
+        .bind(refreshed_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let read = || async {
+        let row = catalog.stream_media_profile(refreshed_id).await.unwrap();
+        serde_json::to_value(row.unwrap()).unwrap()
+    };
+    assert_eq!(read().await, json!(hevc));
+
+    // A partial measurement keeps the values of the same codec.
+    let partial = StreamMediaProfileRow {
+        video_codec: Some("h265".to_owned()),
+        audio_codec: Some("ac3".to_owned()),
+        ..StreamMediaProfileRow::default()
+    };
+    catalog
+        .record_stream_media_profile(refreshed_id, &partial)
+        .await
+        .unwrap();
+    let row = read().await;
+    assert_eq!(
+        (&row["video_width"], &row["video_bit_depth"]),
+        (&json!(1_920), &json!(10))
+    );
+    assert_eq!(
+        (&row["audio_codec"], &row["audio_channels"]),
+        (&json!("ac3"), &json!(null))
+    );
+
+    // A new video codec removes the values of the old codec.
+    catalog
+        .record_stream_media_profile(
+            refreshed_id,
+            &StreamMediaProfileRow {
+                video_codec: Some("h264".to_owned()),
+                ..StreamMediaProfileRow::default()
+            },
+        )
+        .await
+        .unwrap();
+    let row = read().await;
+    assert_eq!(
+        (&row["video_codec"], &row["video_width"]),
+        (&json!("h264"), &json!(null))
+    );
+
+    // A later health check is newer than the live measurement.
+    sqlx::query(
+        "UPDATE provider_streams SET video_codec = 'mpeg2video', video_width = 720,
+             health_checked_at = now() + interval '1 minute' WHERE id = $1",
+    )
+    .bind(refreshed_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let row = read().await;
+    assert_eq!(
+        (&row["video_codec"], &row["video_width"]),
+        (&json!("mpeg2video"), &json!(720))
+    );
+
+    drop(catalog);
+    drop(pool);
     drop(database);
     drop_isolated_schema(&admin, &schema).await;
 }

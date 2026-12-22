@@ -7725,14 +7725,9 @@ async fn open_channel_response(
         Ok(source) => source,
         Err(response) => return *response,
     };
-    let profile = slate_profile(state, provider_stream_id).await;
-    let audio_channels = profile.audio_channels;
-    let catalog = state.catalog_repository.clone();
-    let hook: iptv_media::slate::ViewerHook = Arc::new(move |viewer: &ViewerHandle| {
-        passive_capture::spawn_passive_capture(catalog.as_ref(), channel_id, viewer);
-        rate_capture::spawn_rate_capture(catalog.as_ref(), provider_stream_id, viewer);
-    });
-    let options = SlateOptions::new(profile).with_viewer_hook(hook);
+    let measured = measured_profile(state, provider_stream_id).await;
+    let audio_channels = SlateProfile::from_measured(&measured).audio_channels;
+    let options = slate_options(state, channel_id, provider_stream_id, measured, container);
     let mut attempt = 1;
     loop {
         let tracker = stream_sessions::StreamSessionTracker::start(
@@ -7859,28 +7854,64 @@ async fn first_remux_output(
     }
 }
 
+/// Builds the slate options of one channel open.
+///
+/// A Matroska track has one codec from its header to its end, so that output
+/// cannot continue with media in another video codec.
+fn slate_options(
+    state: &AppState,
+    channel_id: Uuid,
+    provider_stream_id: Option<Uuid>,
+    measured: MeasuredStreamProfile,
+    container: OutputContainer,
+) -> SlateOptions {
+    let catalog = state.catalog_repository.clone();
+    let format_catalog = catalog.clone();
+    let options = SlateOptions::new(measured)
+        .with_viewer_hook(Arc::new(move |viewer: &ViewerHandle| {
+            passive_capture::spawn_passive_capture(catalog.as_ref(), channel_id, viewer);
+            rate_capture::spawn_rate_capture(catalog.as_ref(), provider_stream_id, viewer);
+        }))
+        .with_format_hook(Arc::new(move |metadata: &iptv_media::StreamMetadata| {
+            passive_capture::spawn_format_store(
+                format_catalog.as_ref(),
+                provider_stream_id,
+                metadata,
+            );
+        }));
+    if container == OutputContainer::MpegTs {
+        options
+    } else {
+        options.with_fixed_video_codec()
+    }
+}
+
 /// Reads the last measured media profile of the primary provider stream. A
-/// missing or failed read gives the safe default profile.
-async fn slate_profile(state: &AppState, provider_stream_id: Option<Uuid>) -> SlateProfile {
+/// missing or failed read gives an empty profile.
+async fn measured_profile(
+    state: &AppState,
+    provider_stream_id: Option<Uuid>,
+) -> MeasuredStreamProfile {
     let (Some(catalog), Some(provider_stream_id)) =
         (state.catalog_repository.as_ref(), provider_stream_id)
     else {
-        return SlateProfile::default();
+        return MeasuredStreamProfile::default();
     };
     match catalog.stream_media_profile(provider_stream_id).await {
-        Ok(Some(row)) => SlateProfile::from_measured(&MeasuredStreamProfile {
+        Ok(Some(row)) => MeasuredStreamProfile {
             video_codec: row.video_codec,
             video_width: row.video_width.map(i64::from),
             video_height: row.video_height.map(i64::from),
             video_fps: row.video_fps,
+            video_bit_depth: row.video_bit_depth.map(i64::from),
             audio_codec: row.audio_codec,
             audio_channels: row.audio_channels.map(i64::from),
             audio_sample_rate: row.audio_sample_rate.map(i64::from),
-        }),
-        Ok(None) => SlateProfile::default(),
+        },
+        Ok(None) => MeasuredStreamProfile::default(),
         Err(error) => {
-            tracing::warn!(%error, "slate profile read failed; the default profile is used");
-            SlateProfile::default()
+            tracing::warn!(%error, "slate profile read failed; the slate codec comes from live media");
+            MeasuredStreamProfile::default()
         }
     }
 }
@@ -14266,6 +14297,122 @@ mod tests {
             }
         });
         (format!("http://{address}"), count)
+    }
+
+    /// Adds one channel with one provider stream. Returns the channel ID and
+    /// the stream ID.
+    async fn insert_format_channel(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
+        let [account_id, snapshot_id, stream_id, channel_id] =
+            std::array::from_fn(|_| Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO provider_accounts (id, name, source_type, base_url_template) VALUES ($1, 'format-source', 'm3u', 'https://provider.test/')",
+        )
+        .bind(account_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO source_snapshots (id, provider_account_id, kind, status, checksum_sha256, byte_count, activated_at) VALUES ($1, $2, 'm3u', 'active', 'format-checksum', 1, now())",
+        )
+        .bind(snapshot_id)
+        .bind(account_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO provider_streams (id, snapshot_id, provider_account_id, stable_key, name, url_template, supported) VALUES ($1, $2, $3, 'format-1', 'Network One', 'https://provider.test/stream', true)",
+        )
+        .bind(stream_id)
+        .bind(snapshot_id)
+        .bind(account_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channels (id, channel_number, name) VALUES ($1, '902', 'Network One')",
+        )
+        .bind(channel_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channel_streams (channel_id, provider_stream_id, priority) VALUES ($1, $2, 0)",
+        )
+        .bind(channel_id)
+        .bind(stream_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        (channel_id, stream_id)
+    }
+
+    #[tokio::test]
+    async fn live_formats_reach_the_next_slate_and_failed_samples_do_not_block() {
+        const HEVC: &[u8] = include_bytes!("../../../tests/fixtures/ts/hevc_main10_1080p_aac.ts");
+
+        if std::env::var("IPTV_TEST_DATABASE_URL").is_err() {
+            eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL API integration test");
+            return;
+        }
+        let (admin, database, schema) = isolated_database().await;
+        let (channel_id, stream_id) = insert_format_channel(database.pool()).await;
+        let app_state = state_with_database(Some(database.clone()));
+        let catalog = app_state.catalog_repository.clone().unwrap();
+        let window = Duration::from_millis(200);
+        let sample = async |channel: Uuid, media: &'static [u8]| {
+            let ring = iptv_media::MpegTsRing::new(
+                iptv_media::MpegTsRingConfig::new(4_096, 4_096).unwrap(),
+            );
+            if !media.is_empty() {
+                ring.push(media).unwrap();
+            }
+            passive_capture::sample_channel(&catalog, channel, ring.subscribe(), window).await
+        };
+
+        // No data, no video size, and no channel each allow a new sample.
+        assert!(!sample(channel_id, &[]).await);
+        assert_eq!(
+            measured_profile(&app_state, Some(stream_id)).await,
+            MeasuredStreamProfile::default()
+        );
+        assert!(!sample(Uuid::now_v7(), HEVC).await);
+        assert!(sample(channel_id, HEVC).await);
+        let measured = measured_profile(&app_state, Some(stream_id)).await;
+        assert_eq!(measured.video_codec.as_deref(), Some("h265"));
+        assert_eq!(measured.video_bit_depth, Some(10));
+
+        // The slate path stores the live format of each open.
+        passive_capture::spawn_format_store(
+            Some(&catalog),
+            Some(stream_id),
+            &iptv_media::StreamMetadata {
+                video_codec: Some("h264".to_owned()),
+                ..iptv_media::StreamMetadata::default()
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while measured_profile(&app_state, Some(stream_id))
+                .await
+                .video_codec
+                .as_deref()
+                != Some("h264")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the live format must replace the stored format");
+        passive_capture::spawn_format_store(None, None, &iptv_media::StreamMetadata::default());
+
+        // A database error gives an empty profile and allows a new sample.
+        database.pool().close().await;
+        assert_eq!(
+            measured_profile(&app_state, Some(stream_id)).await,
+            MeasuredStreamProfile::default()
+        );
+        assert!(!sample(channel_id, HEVC).await);
+        drop(app_state);
+        drop_isolated_database(&admin, database, schema).await;
     }
 
     #[tokio::test]

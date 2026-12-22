@@ -2,9 +2,11 @@
 //! holds.
 //!
 //! The analyzer reads the PAT and PMT, then scans the video and audio
-//! elementary streams for an H.264 sequence parameter set and an AAC ADTS
-//! header. It never opens a network connection. A caller feeds it packets from
+//! elementary streams for the first H.264, H.265, or MPEG-2 sequence header and
+//! an AAC ADTS header. It never opens a network connection. A caller feeds it packets from
 //! an independent ring cursor of a live session.
+
+mod hevc;
 
 use std::time::Duration;
 
@@ -33,6 +35,8 @@ pub struct StreamMetadata {
     pub video_width: Option<u32>,
     pub video_height: Option<u32>,
     pub video_fps: Option<f64>,
+    /// The luma bit depth. Only H.265 video supplies this value.
+    pub video_bit_depth: Option<u8>,
     pub audio_codec: Option<String>,
     pub audio_channels: Option<u8>,
     pub audio_sample_rate: Option<u32>,
@@ -97,6 +101,20 @@ impl PassiveStreamAnalyzer {
             && (self.audio_type != Some(0x0f) || self.metadata.audio_sample_rate.is_some())
     }
 
+    /// Returns true when the data gives all values that a slate copies.
+    ///
+    /// The size of a video codec without a header parser stays unknown, so the
+    /// function does not wait for it. A program can have no video or no audio.
+    #[must_use]
+    pub fn knows_slate_format(&self) -> bool {
+        let video_known = match self.video_type {
+            Some(0x01 | 0x02 | 0x1b | 0x24) => self.metadata.video_width.is_some(),
+            Some(_) => true,
+            None => self.audio_type.is_some(),
+        };
+        video_known && (self.audio_type != Some(0x0f) || self.metadata.audio_sample_rate.is_some())
+    }
+
     fn observe_packet(&mut self, packet: &[u8]) {
         if packet[0] != 0x47 {
             return;
@@ -122,12 +140,14 @@ impl PassiveStreamAnalyzer {
                 self.video_es.drain(..self.video_es.len() - keep);
             }
             self.video_es.extend_from_slice(payload);
-            if self.video_type == Some(0x1b)
-                && let Some(sps) = find_h264_sps(&self.video_es)
-            {
+            let info = self
+                .video_type
+                .and_then(|stream_type| find_sequence(stream_type, &self.video_es));
+            if let Some(sps) = info {
                 self.metadata.video_width = Some(sps.width);
                 self.metadata.video_height = Some(sps.height);
                 self.metadata.video_fps = sps.fps;
+                self.metadata.video_bit_depth = sps.bit_depth;
                 self.video_es = Vec::new();
             }
         }
@@ -167,20 +187,26 @@ impl PassiveStreamAnalyzer {
             }
         }
         if let Some((pid, stream_type)) = video
-            && self.video_pid != Some(pid)
+            && (self.video_pid, self.video_type) != (Some(pid), Some(stream_type))
         {
             self.video_pid = Some(pid);
             self.video_type = Some(stream_type);
             self.video_es.clear();
             self.metadata.video_codec = codec_name_for_stream_type(stream_type).map(str::to_owned);
+            self.metadata.video_width = None;
+            self.metadata.video_height = None;
+            self.metadata.video_fps = None;
+            self.metadata.video_bit_depth = None;
         }
         if let Some((pid, stream_type)) = audio
-            && self.audio_pid != Some(pid)
+            && (self.audio_pid, self.audio_type) != (Some(pid), Some(stream_type))
         {
             self.audio_pid = Some(pid);
             self.audio_type = Some(stream_type);
             self.audio_es.clear();
             self.metadata.audio_codec = codec_name_for_stream_type(stream_type).map(str::to_owned);
+            self.metadata.audio_sample_rate = None;
+            self.metadata.audio_channels = None;
         }
     }
 }
@@ -224,41 +250,78 @@ fn packet_payload(packet: &[u8]) -> Option<&[u8]> {
     packet.get(offset..)
 }
 
+#[derive(Debug)]
 struct SpsInfo {
     width: u32,
     height: u32,
     fps: Option<f64>,
+    bit_depth: Option<u8>,
 }
 
-/// Finds the first parsable H.264 SPS in an Annex B byte sequence.
-fn find_h264_sps(data: &[u8]) -> Option<SpsInfo> {
+/// Finds the first valid sequence header of a video elementary stream.
+fn find_sequence(stream_type: u8, data: &[u8]) -> Option<SpsInfo> {
+    match stream_type {
+        0x01 | 0x02 => find_unit(data, |unit| {
+            (unit[0] == 0xb3).then(|| parse_mpeg2_sequence(&unit[1..]))?
+        }),
+        0x1b => find_unit(data, |unit| {
+            (unit[0] & 0x1f == 7).then(|| parse_sps(&unescape(&unit[1..])))?
+        }),
+        0x24 => find_unit(data, |unit| {
+            let payload = unit.get(2..)?;
+            ((unit[0] >> 1) & 0x3f == 33).then(|| hevc::parse_hevc_sps(&unescape(payload)))?
+        }),
+        _ => None,
+    }
+}
+
+/// Gives each complete unit that follows a start code to `parse` and returns
+/// the first result. A unit that reaches the end of the buffer can be partial,
+/// so the function ignores it.
+fn find_unit<T>(data: &[u8], parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    let mut start: Option<usize> = None;
     let mut index = 0;
-    while index + 4 < data.len() {
-        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
-            if data[index + 3] & 0x1f == 7 {
-                let start = index + 4;
-                let mut end = data.len();
-                let mut scan = start;
-                while scan + 2 < data.len() {
-                    if data[scan] == 0 && data[scan + 1] == 0 && data[scan + 2] <= 1 {
-                        end = scan;
-                        break;
-                    }
-                    scan += 1;
-                }
-                // A NAL that reaches the end of the buffer can be partial.
-                if end < data.len()
-                    && let Some(info) = parse_sps(&unescape(&data[start..end]))
-                {
-                    return Some(info);
-                }
-            }
+    while index + 2 < data.len() {
+        if data[index] != 0 || data[index + 1] != 0 || data[index + 2] > 1 {
+            index += 1;
+            continue;
+        }
+        if let Some(begin) = start.take()
+            && begin < index
+            && let Some(result) = parse(&data[begin..index])
+        {
+            return Some(result);
+        }
+        if data[index + 2] == 1 {
+            start = Some(index + 3);
             index += 3;
         } else {
             index += 1;
         }
     }
     None
+}
+
+/// Parses an MPEG-1 or MPEG-2 sequence header that follows the start code.
+fn parse_mpeg2_sequence(data: &[u8]) -> Option<SpsInfo> {
+    const RATES: [f64; 8] = [23.98, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0];
+    let mut reader = BitReader::new(data);
+    let width = reader.bits(12)?;
+    let height = reader.bits(12)?;
+    reader.bits(4)?; // aspect ratio
+    let rate = usize::try_from(reader.bits(4)?).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(SpsInfo {
+        width,
+        height,
+        fps: rate
+            .checked_sub(1)
+            .and_then(|index| RATES.get(index))
+            .copied(),
+        bit_depth: None,
+    })
 }
 
 /// Removes emulation prevention bytes from a NAL payload.
@@ -299,6 +362,10 @@ impl<'a> BitReader<'a> {
             value = (value << 1) | self.bit()?;
         }
         Some(value)
+    }
+
+    fn skip(&mut self, count: usize) {
+        self.position += count;
     }
 
     fn ue(&mut self) -> Option<u32> {
@@ -407,7 +474,12 @@ fn parse_sps(rbsp: &[u8]) -> Option<SpsInfo> {
         return None;
     }
     let fps = parse_vui_fps(&mut reader);
-    Some(SpsInfo { width, height, fps })
+    Some(SpsInfo {
+        width,
+        height,
+        fps,
+        bit_depth: None,
+    })
 }
 
 /// Reads the VUI timing fields. Returns `None` when the VUI is absent or
@@ -437,14 +509,15 @@ fn parse_vui_fps(reader: &mut BitReader<'_>) -> Option<f64> {
     }
     let units = reader.bits(32)?;
     let scale = reader.bits(32)?;
-    if units == 0 || scale == 0 {
-        return None;
-    }
-    let fps = f64::from(scale) / (2.0 * f64::from(units));
-    if !(1.0..=240.0).contains(&fps) {
-        return None;
-    }
-    Some((fps * 100.0).round() / 100.0)
+    rounded_frame_rate(f64::from(scale) / (2.0 * f64::from(units)))
+}
+
+/// Returns a plausible frame rate with two decimal digits. Missing timing data
+/// gives a value that is not finite, which is not in the range.
+fn rounded_frame_rate(fps: f64) -> Option<f64> {
+    (1.0..=240.0)
+        .contains(&fps)
+        .then(|| (fps * 100.0).round() / 100.0)
 }
 
 /// Finds the first ADTS header and returns the sample rate and channel count.
@@ -495,6 +568,36 @@ mod tests {
         assert_eq!(metadata.audio_channels, Some(2));
         assert_eq!(metadata.audio_sample_rate, Some(48_000));
         assert!(analyzer.is_done());
+    }
+
+    #[test]
+    fn hevc_fixture_yields_10_bit_values() {
+        let mut analyzer = PassiveStreamAnalyzer::new();
+        analyzer.push(include_bytes!(
+            "../../../tests/fixtures/ts/hevc_main10_1080p_aac.ts"
+        ));
+        let metadata = analyzer.metadata();
+        assert_eq!(metadata.video_codec.as_deref(), Some("h265"));
+        assert_eq!(metadata.video_width, Some(1_920));
+        assert_eq!(metadata.video_height, Some(1_080));
+        assert_eq!(metadata.video_fps, Some(59.94));
+        assert_eq!(metadata.video_bit_depth, Some(10));
+        assert_eq!(metadata.audio_sample_rate, Some(48_000));
+        assert!(analyzer.is_done());
+    }
+
+    #[test]
+    fn mpeg2_sequence_header_gives_the_size_and_rate() {
+        let data = [
+            0, 0, 1, 0xb3, 0x2d, 0x01, 0xe0, 0x34, 0xff, 0xff, 0, 0, 1, 0xb8, 0,
+        ];
+        let sequence = find_sequence(0x02, &data).unwrap();
+        assert_eq!((sequence.width, sequence.height), (720, 480));
+        assert_eq!(sequence.fps, Some(29.97));
+        // The end of the data can cut the header, so it does not count.
+        assert!(find_sequence(0x02, &data[..10]).is_none());
+        assert!(find_sequence(0x10, &data).is_none());
+        assert!(parse_mpeg2_sequence(&[0, 0, 0, 0x14]).is_none());
     }
 
     #[test]

@@ -279,6 +279,50 @@ services:
         condition: service_started
     restart: "no"
 
+  # The slate provider waits before it sends media. Channel 3 is down for
+  # longer than the relay waits for an unknown video codec.
+  fake-provider-slate:
+    image: iptv-gateway-core:local
+    entrypoint: ["test-provider"]
+    profiles: ["test"]
+    environment:
+      FAKE_PROVIDER_BIND: 0.0.0.0:8090
+      FAKE_PROVIDER_BASE_URL: http://fake-provider-slate:8090
+      FAKE_PROVIDER_FORMAT: ts
+      FAKE_PROVIDER_MAX_CONNECTIONS: "3"
+      FAKE_PROVIDER_VIDEO_FORMATS: hevc10,h264,hevc10
+      FAKE_PROVIDER_START_DELAYS: 7,7,3
+      FAKE_PROVIDER_OUTAGES: 0,0,18
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:8090/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: "no"
+
+  slate-acceptance:
+    image: iptv-gateway-core:local
+    entrypoint: ["slate-acceptance"]
+    profiles: ["test"]
+    environment:
+      IPTV_GATEWAY_URL: http://gateway:8080
+      IPTV_OUTPUT_TOKEN: ${IPTV_OUTPUT_TOKEN}
+      IPTV_ADMIN_BOOTSTRAP_TOKEN: ${IPTV_ADMIN_BOOTSTRAP_TOKEN}
+      SLATE_PROVIDER_URL: http://fake-provider-slate:8090
+      SLATE_ACCEPTANCE_SECONDS: ${SLATE_ACCEPTANCE_SECONDS:-25}
+    depends_on:
+      gateway:
+        condition: service_started
+      core:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+      fake-provider-slate:
+        condition: service_healthy
+    restart: "no"
+
   scale-gate:
     image: iptv-gateway-core:local
     entrypoint: ["scale-gate"]
