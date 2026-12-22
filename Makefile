@@ -1,4 +1,4 @@
-.PHONY: doctor fmt lint audit test test-rust test-web test-integration test-e2e test-e2e-ci test-coverage-script test-runner test-openapi-drift-check test-caddy-security test-release-compose postgres-test coverage coverage-rust coverage-web coverage-changed openapi-snapshot openapi-drift-check fuzz-smoke docs-build compose-health compose-e2e-ci ci build compose-config compose-release-config compose-up compose-down compose-dev-up compose-dev-down compose-dev-logs compose-dev-build media-acceptance fault-acceptance live-acceptance live-jellyfin-acceptance provider-stream-compare test-provider-stream-compare test-live-api-acceptance jellyfin-acceptance failover-acceptance scale-gate scale-gate-build scale-gate-smoke scale-gate-pinned clean-debug dev
+.PHONY: doctor fmt lint audit test test-rust test-web test-integration test-e2e test-e2e-ci test-coverage-script test-runner test-openapi-drift-check test-caddy-security test-release-compose postgres-test coverage coverage-rust coverage-web coverage-changed openapi-snapshot openapi-drift-check fuzz-smoke docs-build compose-health compose-e2e-ci ci build compose-config compose-release-config compose-up compose-down compose-dev-up compose-dev-down compose-dev-logs compose-dev-build media-acceptance fault-acceptance live-acceptance live-jellyfin-acceptance provider-stream-compare test-provider-stream-compare test-live-api-acceptance jellyfin-acceptance failover-acceptance slate-acceptance scale-gate scale-gate-build scale-gate-smoke scale-gate-pinned clean-debug dev
 
 DEV_COMPOSE = docker-compose --parallel 1 -f docker-compose.yml -f docker-compose.dev.yml
 
@@ -52,7 +52,7 @@ test-parallel: postgres-test
 	wait
 
 coverage-rust: postgres-test
-	IPTV_TEST_DATABASE_URL=$(IPTV_TEST_DATABASE_URL) cargo llvm-cov --workspace --all-features --all-targets --ignore-filename-regex 'apps/server/src/bin/(test-provider|media-acceptance|fault-acceptance|failover-acceptance|live-acceptance)\.rs' --fail-under-lines 86 --fail-under-functions 86 --fail-under-regions 86
+	IPTV_TEST_DATABASE_URL=$(IPTV_TEST_DATABASE_URL) cargo llvm-cov --workspace --all-features --all-targets --ignore-filename-regex 'apps/server/src/bin/(test-provider|media-acceptance|fault-acceptance|failover-acceptance|slate-acceptance|live-acceptance)\.rs' --fail-under-lines 86 --fail-under-functions 86 --fail-under-regions 86
 
 coverage-web:
 	cd apps/web && CI=true pnpm run coverage
@@ -189,6 +189,13 @@ failover-acceptance:
 	trap 'docker-compose --project-name iptv-failover-acceptance --env-file .env.test --profile test down --volumes --remove-orphans' EXIT; \
 	docker-compose --project-name iptv-failover-acceptance --env-file .env.test build core; \
 	docker-compose --project-name iptv-failover-acceptance --env-file .env.test --profile test up --abort-on-container-exit --exit-code-from failover-acceptance failover-acceptance
+
+# Prove that a slate has the video codec of the live media. The provider waits
+# before it sends H.265 Main 10 or H.264 media.
+slate-acceptance:
+	trap 'docker-compose --project-name iptv-slate-acceptance --env-file .env.test --profile test down --volumes --remove-orphans' EXIT; \
+	docker-compose --project-name iptv-slate-acceptance --env-file .env.test build core; \
+	docker-compose --project-name iptv-slate-acceptance --env-file .env.test --profile test up --abort-on-container-exit --exit-code-from slate-acceptance slate-acceptance
 
 live-acceptance-gateway:
 	trap 'IPTV_GATEWAY_PORT=18080 IPTV_POSTGRES_PORT=54339 docker-compose --project-name iptv-live-acceptance --env-file .env.test down --volumes --remove-orphans' EXIT; \

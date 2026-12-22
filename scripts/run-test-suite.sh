@@ -153,6 +153,7 @@ run_stage media-acceptance make media-acceptance
 run_stage fault-acceptance make fault-acceptance
 run_stage jellyfin-acceptance make jellyfin-acceptance
 run_stage failover-acceptance make failover-acceptance
+run_stage slate-acceptance make slate-acceptance
 run_stage Compose-health make compose-health
 run_stage Compose-config make compose-config
 run_stage Compose-release-config make compose-release-config

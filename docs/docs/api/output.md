@@ -65,7 +65,26 @@ The relay retries the provider while the slate plays. Each retry opens at most o
 - When the pool is full, the relay retries each 500 ms.
 - After a provider error, the relay waits 1 s, then 2 s, then 4 s, up to 30 s.
 
-When live media is ready, the relay splices it into the same response. The slate uses the last measured resolution, frame rate, and codecs of the channel. When no measured data exists, the slate uses 1280x720 H.264 at 30 fps with 48 kHz stereo AAC.
+When live media is ready, the relay splices it into the same response.
+
+The slate has the same format as the live media. The format includes the resolution, the frame rate, the bit depth, and the codecs. The relay gets the format from these sources, in this order:
+
+1. The live media, when the provider sent data before the slate starts.
+2. The last measurement of the channel. A provider refresh does not remove this measurement.
+3. The default format: 1280x720 H.264 at 30 fps with 48 kHz stereo AAC.
+
+An H.265 slate can have a lower frame rate than the live media. The relay decreases the rate until the slate has the pixel rate of 4K at 7.5 fps or less. For example, a 1080p slate has 30 fps or less. The resolution, the codec, and the bit depth do not change.
+
+The relay stores each measurement for the provider stream that sent the media. A measurement of an alternate stream does not change the format of the primary stream.
+
+A request waits 3 s for live media before the slate starts. The wait is longer in these conditions:
+
+- When live media is in the buffer, the request waits a maximum of 9 s.
+- When the relay does not know the video codec, the request waits a maximum of 16 s. A silent provider then gets a slate in the default format.
+
+A Matroska track cannot change its video codec. If the live media has a different video codec than the slate, the relay ends the Matroska response before the live media. The relay stores the new codec, and the next request gets a slate in that codec. An MPEG-TS response continues with the new codec.
+
+A slate can have only H.264 or H.265 video. If a Matroska response needs a different video codec, the relay does not send a slate. The response then stays open without media until live media is ready.
 
 The endpoint sends an HTTP error only for a channel without a source or for a configuration error.
 

@@ -36,8 +36,8 @@ pub use process::{
     ProcessFailureStage, ProcessInputSession, VlcInputAdapter,
 };
 pub use recovery::{
-    DEFAULT_RECOVERY_WINDOW, HttpTsSessionSnapshot, MAX_RECOVERY_WINDOW, RecoveryConfigError,
-    RecoveryPolicy, SessionFailureKind, SessionState,
+    ActiveStreamReader, DEFAULT_RECOVERY_WINDOW, HttpTsSessionSnapshot, MAX_RECOVERY_WINDOW,
+    RecoveryConfigError, RecoveryPolicy, SessionFailureKind, SessionState,
 };
 pub use registry::SharedSessionRegistry;
 pub use remux::{

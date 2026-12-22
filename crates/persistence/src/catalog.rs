@@ -8738,15 +8738,87 @@ pub struct StreamMediaProfileRow {
     pub video_width: Option<i32>,
     pub video_height: Option<i32>,
     pub video_fps: Option<f64>,
+    pub video_bit_depth: Option<i32>,
     pub audio_codec: Option<String>,
     pub audio_channels: Option<i32>,
     pub audio_sample_rate: Option<i32>,
 }
 
 impl CatalogRepository {
+    /// Stores the media profile that a live session measured.
+    ///
+    /// The profile belongs to the stable key of the stream, so it stays after a
+    /// provider refresh replaces the stream row. A missing value keeps the
+    /// stored value while the video codec is the same. The method returns
+    /// `false` when the profile has no video codec or the stream does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error when the query fails.
+    pub async fn record_stream_media_profile(
+        &self,
+        provider_stream_id: Uuid,
+        profile: &StreamMediaProfileRow,
+    ) -> Result<bool, PersistenceError> {
+        let Some(video_codec) = profile.video_codec.as_deref() else {
+            return Ok(false);
+        };
+        let rows = sqlx::query(
+            r"
+            INSERT INTO stream_media_profiles AS smp (
+                provider_account_id, stable_key, video_codec, video_width, video_height,
+                video_fps, video_bit_depth, audio_codec, audio_channels, audio_sample_rate
+            )
+            SELECT ps.provider_account_id, ps.stable_key, $2, $3, $4, $5, $6, $7, $8, $9
+              FROM provider_streams ps
+             WHERE ps.id = $1
+            ON CONFLICT (provider_account_id, stable_key) DO UPDATE SET
+                video_codec = EXCLUDED.video_codec,
+                video_width = COALESCE(EXCLUDED.video_width,
+                    CASE WHEN smp.video_codec = EXCLUDED.video_codec THEN smp.video_width END),
+                video_height = COALESCE(EXCLUDED.video_height,
+                    CASE WHEN smp.video_codec = EXCLUDED.video_codec THEN smp.video_height END),
+                video_fps = COALESCE(EXCLUDED.video_fps,
+                    CASE WHEN smp.video_codec = EXCLUDED.video_codec THEN smp.video_fps END),
+                video_bit_depth = COALESCE(EXCLUDED.video_bit_depth,
+                    CASE WHEN smp.video_codec = EXCLUDED.video_codec THEN smp.video_bit_depth END),
+                audio_codec = COALESCE(EXCLUDED.audio_codec,
+                    CASE WHEN smp.video_codec = EXCLUDED.video_codec THEN smp.audio_codec END),
+                audio_channels = COALESCE(EXCLUDED.audio_channels,
+                    CASE WHEN smp.audio_codec = EXCLUDED.audio_codec
+                              OR (EXCLUDED.audio_codec IS NULL
+                                  AND smp.video_codec = EXCLUDED.video_codec)
+                         THEN smp.audio_channels END),
+                audio_sample_rate = COALESCE(EXCLUDED.audio_sample_rate,
+                    CASE WHEN smp.audio_codec = EXCLUDED.audio_codec
+                              OR (EXCLUDED.audio_codec IS NULL
+                                  AND smp.video_codec = EXCLUDED.video_codec)
+                         THEN smp.audio_sample_rate END),
+                measured_at = now()
+            ",
+        )
+        .bind(provider_stream_id)
+        .bind(video_codec)
+        .bind(profile.video_width)
+        .bind(profile.video_height)
+        .bind(profile.video_fps)
+        .bind(profile.video_bit_depth)
+        .bind(profile.audio_codec.as_deref())
+        .bind(profile.audio_channels)
+        .bind(profile.audio_sample_rate)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(rows != 0)
+    }
+
     /// Reads the last measured media profile of one provider stream.
     ///
-    /// The stream slates use this profile. The method only reads data.
+    /// The stream slates use this profile. The method only reads data. The
+    /// values come from the live measurement of the stable stream key. When a
+    /// later health check stored another codec in the stream row, the values of
+    /// that codec come from the stream row. A health check does not measure the
+    /// size or the bit depth, so the same codec keeps the measured values.
     ///
     /// # Errors
     ///
@@ -8757,17 +8829,45 @@ impl CatalogRepository {
     ) -> Result<Option<StreamMediaProfileRow>, PersistenceError> {
         Ok(sqlx::query_as::<_, StreamMediaProfileRow>(
             r"
-            SELECT ps.video_codec,
-                   ps.video_width,
-                   ps.video_height,
-                   COALESCE(sm.frame_rate, ps.video_fps)::double precision AS video_fps,
-                   ps.audio_codec,
-                   ps.audio_channels,
-                   ps.audio_sample_rate
+            SELECT CASE WHEN live.video THEN smp.video_codec ELSE ps.video_codec END
+                       AS video_codec,
+                   CASE WHEN live.video THEN smp.video_width ELSE ps.video_width END
+                       AS video_width,
+                   CASE WHEN live.video THEN smp.video_height ELSE ps.video_height END
+                       AS video_height,
+                   COALESCE(
+                       sm.frame_rate::double precision,
+                       CASE WHEN live.video THEN smp.video_fps
+                            ELSE ps.video_fps::double precision END
+                   ) AS video_fps,
+                   CASE WHEN live.video THEN smp.video_bit_depth END AS video_bit_depth,
+                   CASE WHEN live.audio THEN smp.audio_codec ELSE ps.audio_codec END
+                       AS audio_codec,
+                   CASE WHEN live.audio THEN smp.audio_channels ELSE ps.audio_channels END
+                       AS audio_channels,
+                   CASE WHEN live.audio THEN smp.audio_sample_rate ELSE ps.audio_sample_rate END
+                       AS audio_sample_rate
               FROM provider_streams ps
               LEFT JOIN stream_measurements sm
                 ON sm.provider_account_id = ps.provider_account_id
                AND sm.stable_key = ps.stable_key
+              LEFT JOIN stream_media_profiles smp
+                ON smp.provider_account_id = ps.provider_account_id
+               AND smp.stable_key = ps.stable_key
+             CROSS JOIN LATERAL (
+                 SELECT smp.video_codec IS NOT NULL
+                        AND (ps.video_codec IS NULL
+                             OR ps.health_checked_at IS NULL
+                             OR ps.health_checked_at <= smp.measured_at) AS newer
+             ) measured
+             CROSS JOIN LATERAL (
+                 SELECT measured.newer
+                        OR COALESCE(ps.video_codec = smp.video_codec, false) AS video,
+                        measured.newer
+                        OR (smp.video_codec IS NOT NULL
+                            AND COALESCE(ps.audio_codec = smp.audio_codec,
+                                         ps.audio_codec IS NULL)) AS audio
+             ) live
              WHERE ps.id = $1
             ",
         )

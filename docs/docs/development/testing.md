@@ -274,6 +274,8 @@ The default run includes the Jellyfin acceptance gate with the deterministic tes
 
 The default run includes the cross-provider failover gate with two deterministic test providers.
 
+The default run includes the stream slate gate with a slow deterministic test provider.
+
 Override `IPTV_TEST_DATABASE_URL`, `IPTV_POSTGRES_PORT`, or `IPTV_GATEWAY_PORT` when the default values conflict.
 
 Run the runner self-test without Docker:
@@ -310,6 +312,26 @@ The test uses two test providers with the same channels. Provider A sends MPEG-T
 4. The session list shows provider B in `activeProviderPoolId` after each move.
 
 Set `FAILOVER_ACCEPTANCE_SECONDS` to change the steady playback check after each move. The default value is 10 seconds.
+
+Run the stream slate acceptance test:
+
+```bash
+make slate-acceptance
+```
+
+The test provider waits before it sends media, and the relay has no measurement of the channels. The test reads the Matroska output and makes these checks:
+
+1. The first request for a slow H.265 Main 10 or H.264 channel does not get a slate in a different codec.
+2. The second request for the channel gets a slate in the measured codec.
+3. A client that reads only the start of the output sees the codec of the media.
+4. The output decodes without errors from the slate to the media.
+5. The timestamps increase in an HLS copy of the output.
+6. A channel that is down at the start gets a default slate, and the output ends before media in another codec.
+7. The next request for that channel gets a slate in the measured codec.
+
+Set `SLATE_ACCEPTANCE_SECONDS` to change the time of each viewer. The default value is 25 seconds.
+
+Set `FAKE_PROVIDER_VIDEO_FORMATS`, `FAKE_PROVIDER_START_DELAYS`, and `FAKE_PROVIDER_OUTAGES` on the test provider to change the channels. Each value is a comma-separated list with one item for each channel.
 
 Run the live-provider acceptance test:
 

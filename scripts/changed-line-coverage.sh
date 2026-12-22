@@ -91,6 +91,11 @@ is_production_file() {
     tests/*|*/tests/*|benches/*|*/benches/*|examples/*|*/examples/*|build.rs|*/build.rs|*/bin/*|*.test.*|*.spec.*|e2e/*|*/e2e/*|fuzz/*|*/fuzz/*|migrations/*|*/migrations/*|scripts/*|*/scripts/*|deploy/*|*/deploy/*)
       return 1
       ;;
+    # A `tests.rs` file is the body of a `#[cfg(test)] mod tests;` item.
+    # The coverage report does not include it.
+    tests.rs|*/tests.rs)
+      return 1
+      ;;
     */playwright.config.ts|*/vitest.config.ts|*/vite.config.ts)
       return 1
       ;;
@@ -138,7 +143,7 @@ echo "Run coverage analysis..."
 COV_JSON=""
 WEB_LCOV=""
 if printf '%s\n' "$CHANGED_FILES" | grep -qE '\.rs$'; then
-  COV_JSON=$(cargo llvm-cov --workspace --all-features --all-targets --ignore-filename-regex 'apps/server/src/bin/(test-provider|media-acceptance|fault-acceptance|failover-acceptance|live-acceptance)\.rs' --json 2>/dev/null)
+  COV_JSON=$(cargo llvm-cov --workspace --all-features --all-targets --ignore-filename-regex 'apps/server/src/bin/(test-provider|media-acceptance|fault-acceptance|failover-acceptance|slate-acceptance|live-acceptance)\.rs' --json 2>/dev/null)
 fi
 if printf '%s\n' "$CHANGED_FILES" | grep -qE '\.(ts|tsx)$'; then
   WEB_LCOV=$(cd apps/web && CI=true pnpm run coverage >&2 && cat coverage/lcov.info)

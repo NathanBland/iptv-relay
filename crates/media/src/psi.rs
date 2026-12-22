@@ -235,6 +235,23 @@ fn parse_pat(section: &[u8]) -> Option<(u16, u16)> {
 pub(crate) struct ElementaryStreamInfo {
     pub stream_type: u8,
     pub pid: u16,
+    /// The audio codec that a DVB descriptor gives for private data (0x06).
+    pub dvb_audio: Option<&'static str>,
+}
+
+/// Returns the audio codec of DVB private data from its descriptors.
+pub(crate) fn dvb_audio_codec(descriptors: &[u8]) -> Option<&'static str> {
+    let mut rest = descriptors;
+    while let [tag, length, tail @ ..] = rest {
+        match tag {
+            0x6a => return Some("ac3"),
+            0x7a => return Some("eac3"),
+            0x7b => return Some("dts"),
+            0x7c => return Some("aac"),
+            _ => rest = tail.get(usize::from(*length)..)?,
+        }
+    }
+    None
 }
 
 /// Parses a validated PMT section and returns its elementary stream entries.
@@ -271,7 +288,14 @@ pub(crate) fn parse_pmt_elementary_streams(
         if next > streams_end {
             return None;
         }
-        streams.push(ElementaryStreamInfo { stream_type, pid });
+        let dvb_audio = (stream_type == 0x06)
+            .then(|| section.get(offset + 5..next).and_then(dvb_audio_codec))
+            .flatten();
+        streams.push(ElementaryStreamInfo {
+            stream_type,
+            pid,
+            dvb_audio,
+        });
         offset = next;
     }
     if offset != streams_end {
@@ -541,14 +565,16 @@ mod tests {
             streams[0],
             ElementaryStreamInfo {
                 stream_type: 0x1b,
-                pid: TEST_VIDEO_PID
+                pid: TEST_VIDEO_PID,
+                dvb_audio: None,
             }
         );
         assert_eq!(
             streams[1],
             ElementaryStreamInfo {
                 stream_type: 0x04,
-                pid: TEST_AUDIO_PID
+                pid: TEST_AUDIO_PID,
+                dvb_audio: None,
             }
         );
     }

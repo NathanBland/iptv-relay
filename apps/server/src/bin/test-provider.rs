@@ -6,9 +6,10 @@ use std::{
     net::SocketAddr,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -90,6 +91,87 @@ struct AppState {
     base_url: Arc<str>,
     /// True when the playlist lists HLS streams in place of MPEG-TS streams.
     hls: bool,
+    /// The media format of each MPEG-TS channel.
+    formats: [ChannelFormat; CHANNEL_COUNT],
+    /// The time between the request and the media of each MPEG-TS channel.
+    start_delays: [Duration; CHANNEL_COUNT],
+    /// The time after its first request that each MPEG-TS channel is down.
+    outages: [Duration; CHANNEL_COUNT],
+    first_requests: Arc<[OnceLock<Instant>; CHANNEL_COUNT]>,
+}
+
+/// The media format of one MPEG-TS channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelFormat {
+    Mpeg2,
+    H264,
+    /// H.265 with the Main 10 profile.
+    Hevc10,
+}
+
+impl ChannelFormat {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "mpeg2" => Ok(Self::Mpeg2),
+            "h264" => Ok(Self::H264),
+            "hevc10" => Ok(Self::Hevc10),
+            other => anyhow::bail!(
+                "FAKE_PROVIDER_VIDEO_FORMATS must have mpeg2, h264, or hevc10, not {other}"
+            ),
+        }
+    }
+
+    /// The `FFmpeg` codec arguments. H.264 and H.265 have B-frames, as most
+    /// live streams have.
+    fn arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Mpeg2 => &["-c:v", "mpeg2video", "-c:a", "mp2"],
+            Self::H264 => &[
+                "-c:v", "libx264", "-preset", "veryfast", "-bf", "3", "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+            ],
+            Self::Hevc10 => &[
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                "log-level=error:bframes=3:b-adapt=0",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-c:a",
+                "aac",
+            ],
+        }
+    }
+}
+
+/// Reads one value for each channel from a comma-separated list. No value
+/// gives `default` for each channel.
+fn parse_channel_values<T: Copy>(
+    name: &str,
+    default: T,
+    parse: impl Fn(&str) -> Result<T>,
+    value: Option<&str>,
+) -> Result<[T; CHANNEL_COUNT]> {
+    let value = value.map(str::trim).unwrap_or_default();
+    if value.is_empty() {
+        return Ok([default; CHANNEL_COUNT]);
+    }
+    let values = value
+        .split(',')
+        .map(|item| parse(item.trim()))
+        .collect::<Result<Vec<_>>>()?;
+    values
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{name} must have {CHANNEL_COUNT} values"))
+}
+
+fn parse_seconds(value: &str) -> Result<Duration> {
+    value
+        .parse()
+        .map(Duration::from_secs)
+        .context("a channel time must have whole seconds")
 }
 
 #[derive(Debug, Serialize)]
@@ -118,6 +200,25 @@ async fn main() -> Result<()> {
             .trim_end_matches('/')
             .into(),
         hls: parse_stream_format(env::var("FAKE_PROVIDER_FORMAT").ok().as_deref())?,
+        formats: parse_channel_values(
+            "FAKE_PROVIDER_VIDEO_FORMATS",
+            ChannelFormat::Mpeg2,
+            ChannelFormat::parse,
+            env::var("FAKE_PROVIDER_VIDEO_FORMATS").ok().as_deref(),
+        )?,
+        start_delays: parse_channel_values(
+            "FAKE_PROVIDER_START_DELAYS",
+            Duration::ZERO,
+            parse_seconds,
+            env::var("FAKE_PROVIDER_START_DELAYS").ok().as_deref(),
+        )?,
+        outages: parse_channel_values(
+            "FAKE_PROVIDER_OUTAGES",
+            Duration::ZERO,
+            parse_seconds,
+            env::var("FAKE_PROVIDER_OUTAGES").ok().as_deref(),
+        )?,
+        first_requests: Arc::default(),
     };
     let app = Router::new()
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
@@ -324,6 +425,10 @@ async fn stream(State(state): State<AppState>, Path(channel_path): Path<String>)
     if !(1..=CHANNEL_COUNT).contains(&channel) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let first_request = state.first_requests[channel - 1].get_or_init(Instant::now);
+    if first_request.elapsed() < state.outages[channel - 1] {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     let Some(guard) = state.counters.reserve(channel - 1) else {
         let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
         response
@@ -334,6 +439,9 @@ async fn stream(State(state): State<AppState>, Path(channel_path): Path<String>)
 
     let (video_source, audio_source) = lavfi_sources(channel);
     let service_id = channel.to_string();
+    let format = state.formats[channel - 1];
+    // The encoder starts after the delay, so its output is in real time.
+    tokio::time::sleep(state.start_delays[channel - 1]).await;
     let Ok(mut child) = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -352,14 +460,13 @@ async fn stream(State(state): State<AppState>, Path(channel_path): Path<String>)
             "0:v:0",
             "-map",
             "1:a:0",
-            "-c:v",
-            "mpeg2video",
+        ])
+        .args(format.arguments())
+        .args([
             "-b:v",
             "1200k",
             "-g",
             "30",
-            "-c:a",
-            "mp2",
             "-b:a",
             "128k",
             "-mpegts_service_id",
@@ -485,6 +592,28 @@ mod tests {
         assert!(playlist.contains("10.ts"));
         assert!(!playlist.contains("ENDLIST"));
         assert!(hls_media_playlist(0).contains("#EXT-X-MEDIA-SEQUENCE:0\n"));
+    }
+
+    #[test]
+    fn channel_values_need_one_value_for_each_channel() {
+        let formats = |value| {
+            parse_channel_values("FORMATS", ChannelFormat::Mpeg2, ChannelFormat::parse, value)
+        };
+        assert_eq!(formats(None).unwrap(), [ChannelFormat::Mpeg2; 3]);
+        assert_eq!(formats(Some(" ")).unwrap(), [ChannelFormat::Mpeg2; 3]);
+        assert_eq!(
+            formats(Some("hevc10, h264,mpeg2")).unwrap(),
+            [
+                ChannelFormat::Hevc10,
+                ChannelFormat::H264,
+                ChannelFormat::Mpeg2
+            ]
+        );
+        assert!(formats(Some("h264")).is_err());
+        assert!(formats(Some("h264,h264,vp9")).is_err());
+        let delays = parse_channel_values("DELAYS", Duration::ZERO, parse_seconds, Some("5,0,20"));
+        assert_eq!(delays.unwrap()[2], Duration::from_secs(20));
+        assert!(parse_seconds("x").is_err());
     }
 
     #[test]

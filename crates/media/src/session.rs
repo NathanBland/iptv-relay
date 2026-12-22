@@ -133,6 +133,7 @@ impl HttpTsSessionKey {
 #[derive(Clone, Eq, PartialEq)]
 pub struct HttpTsEndpoint {
     provider_pool_id: Option<Arc<str>>,
+    stream_id: Option<Arc<str>>,
     url: Arc<str>,
     headers: HeaderMap,
     input_format: Option<BrokeredInputFormat>,
@@ -143,6 +144,7 @@ impl fmt::Debug for HttpTsEndpoint {
         formatter
             .debug_struct("HttpTsEndpoint")
             .field("provider_pool_id", &self.provider_pool_id)
+            .field("stream_id", &self.stream_id)
             .field("url", &"<redacted>")
             .field(
                 "header_names",
@@ -161,6 +163,7 @@ impl HttpTsEndpoint {
     pub fn new(url: impl Into<Arc<str>>) -> Self {
         Self {
             provider_pool_id: None,
+            stream_id: None,
             url: url.into(),
             headers: HeaderMap::new(),
             input_format: None,
@@ -171,6 +174,7 @@ impl HttpTsEndpoint {
     pub fn for_provider(provider_pool_id: impl Into<Arc<str>>, url: impl Into<Arc<str>>) -> Self {
         Self {
             provider_pool_id: Some(provider_pool_id.into()),
+            stream_id: None,
             url: url.into(),
             headers: HeaderMap::new(),
             input_format: None,
@@ -187,6 +191,12 @@ impl HttpTsEndpoint {
     /// uses the process input format of its source.
     pub fn set_input_format(&mut self, input_format: BrokeredInputFormat) {
         self.input_format = Some(input_format);
+    }
+
+    /// Sets the ID of the source stream that this endpoint serves. Alternate
+    /// URLs of one stream have the same ID.
+    pub fn set_stream_id(&mut self, stream_id: impl Into<Arc<str>>) {
+        self.stream_id = Some(stream_id.into());
     }
 
     fn effective_input_format(&self, default: BrokeredInputFormat) -> BrokeredInputFormat {
@@ -288,6 +298,11 @@ impl HttpTsSourceSpec {
     /// their values.
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
         self.endpoints[0].headers_mut()
+    }
+
+    /// Sets the ID of the source stream that the primary endpoint serves.
+    pub fn set_stream_id(&mut self, stream_id: impl Into<Arc<str>>) {
+        self.endpoints[0].set_stream_id(stream_id);
     }
 
     pub fn add_alternate(&mut self, endpoint: HttpTsEndpoint) {
@@ -758,6 +773,7 @@ struct PumpResources {
 
 struct PreparedHttpTsEndpoint {
     provider_pool_id: Arc<str>,
+    stream_id: Option<Arc<str>>,
     url: Arc<str>,
     headers: HeaderMap,
 }
@@ -1144,6 +1160,7 @@ fn start_native_http_ts_session(
             &source.endpoints[0].url,
         );
     }
+    diagnostics.set_active_stream(vec![source.endpoints[0].stream_id.clone()], Arc::default());
     let endpoints = source
         .endpoints
         .into_iter()
@@ -1151,6 +1168,7 @@ fn start_native_http_ts_session(
             provider_pool_id: endpoint
                 .provider_pool_id
                 .unwrap_or_else(|| Arc::clone(&source.key.provider_pool_id)),
+            stream_id: endpoint.stream_id,
             url: endpoint.url,
             headers: endpoint.headers,
         })
@@ -1197,15 +1215,21 @@ fn start_process_http_ts_session(
         group,
         ring,
     } = start;
-    let groups = endpoint_pool_groups(&source)
+    let groups: Vec<ProcessGroup> = endpoint_pool_groups(&source)
         .iter()
         .map(|pool_group| ProcessGroup {
             pool_id: Arc::clone(&pool_group.pool_id),
             endpoint: group_broker_endpoint(&source, pool_group),
             input_format: pool_group.input_format,
             base_url: Arc::clone(&source.endpoints[pool_group.indexes[0]].url),
+            stream_ids: pool_group
+                .indexes
+                .iter()
+                .map(|&index| source.endpoints[index].stream_id.clone())
+                .collect(),
         })
         .collect();
+    diagnostics.set_active_stream(groups[group].stream_ids.clone(), process.active_url());
     diagnostics.set_state(SessionState::Priming);
     monitor_process_input(ring.clone(), Arc::clone(&diagnostics));
     let process_id = Arc::new(AtomicU32::new(process.process_id().unwrap_or(0)));
@@ -1323,6 +1347,8 @@ struct ProcessGroup {
     endpoint: CredentialBrokerEndpoint,
     input_format: BrokeredInputFormat,
     base_url: Arc<str>,
+    /// The stream ID of each URL of `endpoint`, in the same order.
+    stream_ids: Vec<Option<Arc<str>>>,
 }
 
 struct ActiveProcessGroup {
@@ -1883,6 +1909,7 @@ async fn start_process_on_any_group(
         {
             Ok(process) => {
                 context.move_on.store(false, Ordering::Relaxed);
+                diagnostics.set_active_stream(group.stream_ids.clone(), process.active_url());
                 if index != current {
                     let mut active = context.active.lock().expect("process group lock");
                     active.index = index;
@@ -2378,6 +2405,7 @@ async fn recover_session(
         keepalive.stop().await;
         let generation = ring.start_new_generation().ok()?;
         diagnostics.set_generation(generation);
+        diagnostics.set_active_stream(vec![endpoint.stream_id.clone()], Arc::default());
         if push_packets(ring, diagnostics, &primed).is_err() {
             diagnostics.record_failure(SessionFailureKind::RingClosed);
             return None;
@@ -2679,6 +2707,12 @@ impl ViewerHandle {
     /// ring alive.
     pub fn rate_reader(&self) -> crate::RingRateReader {
         self.session.ring.rate_reader()
+    }
+
+    /// Reads the ID of the active source stream without keeping the session
+    /// alive.
+    pub fn active_stream(&self) -> crate::ActiveStreamReader {
+        crate::ActiveStreamReader::new(Arc::clone(&self.session.diagnostics))
     }
 
     pub fn session_key(&self) -> &HttpTsSessionKey {
@@ -4924,7 +4958,10 @@ mod tests {
             black_hole_upstream().await,
             MpegTsRingConfig::new(32, 32).unwrap(),
         );
-        source.add_alternate(HttpTsEndpoint::for_provider("pool-b", alternate));
+        let mut endpoint = HttpTsEndpoint::for_provider("pool-b", alternate);
+        endpoint.set_stream_id("stream-b");
+        source.add_alternate(endpoint);
+        source.set_stream_id("stream-a");
         source.set_startup_timeout(Duration::from_secs(10));
         source.set_url_attempt_timeout(Duration::from_millis(100));
 
@@ -4932,6 +4969,10 @@ mod tests {
         let viewer = manager.open(source).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            viewer.active_stream().stream_id().as_deref(),
+            Some("stream-b")
+        );
         assert_eq!(
             manager.provider_snapshot("pool-a").unwrap().active_sessions,
             0,
@@ -5202,12 +5243,16 @@ mod tests {
         );
         // The alternate endpoint omits an explicit pool, so it inherits the
         // source key pool. Both endpoints share one provider lease.
-        source.add_alternate(HttpTsEndpoint::new(format!(
-            "http://{address}/alternate?token=alternate-secret"
-        )));
+        let mut alternate =
+            HttpTsEndpoint::new(format!("http://{address}/alternate?token=alternate-secret"));
+        alternate.set_stream_id("stream-b");
+        source.add_alternate(alternate);
+        source.set_stream_id("stream-a");
         source.set_recovery_policy(recovery);
 
         let first = manager.open(source.clone()).await.unwrap();
+        let active = first.active_stream();
+        assert_eq!(active.stream_id().as_deref(), Some("stream-a"));
         let second = manager.open(source).await.unwrap();
         assert_eq!(first.lease_id(), second.lease_id());
         assert_eq!(
@@ -5231,6 +5276,7 @@ mod tests {
             media_labels(&resumed).iter().all(|label| *label >= 100),
             "same-pool failover must resume from the alternate endpoint"
         );
+        assert_eq!(active.stream_id().as_deref(), Some("stream-b"));
 
         timeout(Duration::from_secs(2), async {
             loop {
@@ -6513,8 +6559,12 @@ mod tests {
         let mut hls =
             HttpTsEndpoint::for_provider("pool-b", format!("http://{address}/b/master.m3u8"));
         hls.set_input_format(BrokeredInputFormat::Hls(crate::HlsBrokerConfig::default()));
+        hls.set_stream_id("stream-b");
         source.add_alternate(hls);
+        source.set_stream_id("stream-a");
         let viewer = manager.open(source).await.unwrap();
+        let active = viewer.active_stream();
+        assert_eq!(active.stream_id().as_deref(), Some("stream-a"));
         let mut stream = viewer.into_byte_stream();
         let reader = tokio::spawn(async move { while stream.next().await.is_some() {} });
 
@@ -6552,6 +6602,7 @@ mod tests {
             0,
             "the move must release the slot of the first pool"
         );
+        assert_eq!(active.stream_id().as_deref(), Some("stream-b"));
         {
             let requests = state.requests.lock().unwrap();
             assert!(requests.get("b/master.m3u8").is_some_and(|hits| *hits >= 1));
