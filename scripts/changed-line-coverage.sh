@@ -91,6 +91,11 @@ is_production_file() {
     tests/*|*/tests/*|benches/*|*/benches/*|examples/*|*/examples/*|build.rs|*/build.rs|*/bin/*|*.test.*|*.spec.*|e2e/*|*/e2e/*|fuzz/*|*/fuzz/*|migrations/*|*/migrations/*|scripts/*|*/scripts/*|deploy/*|*/deploy/*)
       return 1
       ;;
+    # A `tests.rs` file is the body of a `#[cfg(test)] mod tests;` item.
+    # The coverage report does not include it.
+    tests.rs|*/tests.rs)
+      return 1
+      ;;
     */playwright.config.ts|*/vitest.config.ts|*/vite.config.ts)
       return 1
       ;;

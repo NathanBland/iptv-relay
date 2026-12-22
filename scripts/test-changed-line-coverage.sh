@@ -184,4 +184,18 @@ if printf '%s\n' "$TYPES_OUTPUT" | grep -q 'src/lib/api/types.ts'; then
   exit 1
 fi
 
+# A tests.rs module file is outside the coverage report and the gate.
+mkdir -p "$TEST_DIR/src/module"
+printf '%s\n' 'fn helper() {}' > "$TEST_DIR/src/module/tests.rs"
+MODULE_OUTPUT=$(cd "$TEST_DIR" && \
+  FAKE_COVERAGE_JSON='{"data":[{"files":[{"filename":"src/lib.rs","lines":[{"line_number":2,"count":1}]}]}]}' \
+  PATH="$TEST_DIR/bin:$PATH" \
+  GITHUB_BASE_REF=base \
+  "$COVERAGE_SCRIPT" 95)
+if printf '%s\n' "$MODULE_OUTPUT" | grep -q 'src/module/tests.rs'; then
+  echo "Expected a tests.rs module file to stay outside the production gate." >&2
+  printf '%s\n' "$MODULE_OUTPUT" >&2
+  exit 1
+fi
+
 echo "Changed-line coverage script tests passed."
