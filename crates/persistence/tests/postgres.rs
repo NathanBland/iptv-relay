@@ -8960,3 +8960,84 @@ async fn stream_media_profile_survives_a_new_provider_stream_id() {
     drop(database);
     drop_isolated_schema(&admin, &schema).await;
 }
+
+#[tokio::test]
+async fn stream_media_profile_keeps_measured_values_after_partial_updates() {
+    let Some(database_url) = database_url() else {
+        eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL integration test");
+        return;
+    };
+    let (admin, database, schema) = isolated_database(&database_url).await;
+    let pool = database.pool().clone();
+    let catalog = CatalogRepository::new(pool.clone());
+    let (_, _, stream_id) = insert_probe_stream(&pool, uuid::Uuid::now_v7()).await;
+    let hevc = StreamMediaProfileRow {
+        video_codec: Some("h265".to_owned()),
+        video_width: Some(1_920),
+        video_height: Some(1_080),
+        video_fps: Some(59.94),
+        video_bit_depth: Some(10),
+        ..StreamMediaProfileRow::default()
+    };
+    catalog
+        .record_stream_media_profile(stream_id, &hevc)
+        .await
+        .unwrap();
+    let read = || async {
+        let row = catalog.stream_media_profile(stream_id).await.unwrap();
+        serde_json::to_value(row.unwrap()).unwrap()
+    };
+
+    // Audio that the relay does not recognize keeps the stored audio format.
+    let audio = |codec: Option<&str>| StreamMediaProfileRow {
+        video_codec: Some("h265".to_owned()),
+        audio_codec: codec.map(str::to_owned),
+        audio_channels: codec.map(|_| 6),
+        ..StreamMediaProfileRow::default()
+    };
+    for profile in [audio(Some("ac3")), audio(None)] {
+        catalog
+            .record_stream_media_profile(stream_id, &profile)
+            .await
+            .unwrap();
+    }
+    let row = read().await;
+    assert_eq!(
+        (&row["audio_codec"], &row["audio_channels"]),
+        (&json!("ac3"), &json!(6))
+    );
+
+    // A later health check with the same codecs has no size, so the measured
+    // values stay. Another audio codec changes only the audio values.
+    for (audio_codec, channels) in [
+        (Some("ac3"), json!(6)),
+        (None, json!(6)),
+        (Some("aac"), json!(null)),
+    ] {
+        sqlx::query(
+            "UPDATE provider_streams SET video_codec = 'h265', audio_codec = $2,
+                 health_checked_at = now() + interval '1 minute' WHERE id = $1",
+        )
+        .bind(stream_id)
+        .bind(audio_codec)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let row = read().await;
+        assert_eq!(
+            [
+                &row["video_width"],
+                &row["video_fps"],
+                &row["video_bit_depth"]
+            ],
+            [&json!(1_920), &json!(59.94), &json!(10)]
+        );
+        assert_eq!(row["audio_codec"], json!(audio_codec.unwrap_or("ac3")));
+        assert_eq!(row["audio_channels"], channels);
+    }
+
+    drop(catalog);
+    drop(pool);
+    drop(database);
+    drop_isolated_schema(&admin, &schema).await;
+}

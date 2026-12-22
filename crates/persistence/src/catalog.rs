@@ -8782,11 +8782,17 @@ impl CatalogRepository {
                     CASE WHEN smp.video_codec = EXCLUDED.video_codec THEN smp.video_fps END),
                 video_bit_depth = COALESCE(EXCLUDED.video_bit_depth,
                     CASE WHEN smp.video_codec = EXCLUDED.video_codec THEN smp.video_bit_depth END),
-                audio_codec = EXCLUDED.audio_codec,
+                audio_codec = COALESCE(EXCLUDED.audio_codec,
+                    CASE WHEN smp.video_codec = EXCLUDED.video_codec THEN smp.audio_codec END),
                 audio_channels = COALESCE(EXCLUDED.audio_channels,
-                    CASE WHEN smp.audio_codec = EXCLUDED.audio_codec THEN smp.audio_channels END),
+                    CASE WHEN smp.audio_codec = EXCLUDED.audio_codec
+                              OR (EXCLUDED.audio_codec IS NULL
+                                  AND smp.video_codec = EXCLUDED.video_codec)
+                         THEN smp.audio_channels END),
                 audio_sample_rate = COALESCE(EXCLUDED.audio_sample_rate,
                     CASE WHEN smp.audio_codec = EXCLUDED.audio_codec
+                              OR (EXCLUDED.audio_codec IS NULL
+                                  AND smp.video_codec = EXCLUDED.video_codec)
                          THEN smp.audio_sample_rate END),
                 measured_at = now()
             ",
@@ -8809,8 +8815,10 @@ impl CatalogRepository {
     /// Reads the last measured media profile of one provider stream.
     ///
     /// The stream slates use this profile. The method only reads data. The
-    /// values come from the live measurement of the stable stream key, or from
-    /// the stream row when a later health check stored a codec there.
+    /// values come from the live measurement of the stable stream key. When a
+    /// later health check stored another codec in the stream row, the values of
+    /// that codec come from the stream row. A health check does not measure the
+    /// size or the bit depth, so the same codec keeps the measured values.
     ///
     /// # Errors
     ///
@@ -8821,23 +8829,23 @@ impl CatalogRepository {
     ) -> Result<Option<StreamMediaProfileRow>, PersistenceError> {
         Ok(sqlx::query_as::<_, StreamMediaProfileRow>(
             r"
-            SELECT CASE WHEN live.used THEN smp.video_codec ELSE ps.video_codec END
+            SELECT CASE WHEN live.video THEN smp.video_codec ELSE ps.video_codec END
                        AS video_codec,
-                   CASE WHEN live.used THEN smp.video_width ELSE ps.video_width END
+                   CASE WHEN live.video THEN smp.video_width ELSE ps.video_width END
                        AS video_width,
-                   CASE WHEN live.used THEN smp.video_height ELSE ps.video_height END
+                   CASE WHEN live.video THEN smp.video_height ELSE ps.video_height END
                        AS video_height,
                    COALESCE(
                        sm.frame_rate::double precision,
-                       CASE WHEN live.used THEN smp.video_fps
+                       CASE WHEN live.video THEN smp.video_fps
                             ELSE ps.video_fps::double precision END
                    ) AS video_fps,
-                   CASE WHEN live.used THEN smp.video_bit_depth END AS video_bit_depth,
-                   CASE WHEN live.used THEN smp.audio_codec ELSE ps.audio_codec END
+                   CASE WHEN live.video THEN smp.video_bit_depth END AS video_bit_depth,
+                   CASE WHEN live.audio THEN smp.audio_codec ELSE ps.audio_codec END
                        AS audio_codec,
-                   CASE WHEN live.used THEN smp.audio_channels ELSE ps.audio_channels END
+                   CASE WHEN live.audio THEN smp.audio_channels ELSE ps.audio_channels END
                        AS audio_channels,
-                   CASE WHEN live.used THEN smp.audio_sample_rate ELSE ps.audio_sample_rate END
+                   CASE WHEN live.audio THEN smp.audio_sample_rate ELSE ps.audio_sample_rate END
                        AS audio_sample_rate
               FROM provider_streams ps
               LEFT JOIN stream_measurements sm
@@ -8850,7 +8858,15 @@ impl CatalogRepository {
                  SELECT smp.video_codec IS NOT NULL
                         AND (ps.video_codec IS NULL
                              OR ps.health_checked_at IS NULL
-                             OR ps.health_checked_at <= smp.measured_at) AS used
+                             OR ps.health_checked_at <= smp.measured_at) AS newer
+             ) measured
+             CROSS JOIN LATERAL (
+                 SELECT measured.newer
+                        OR COALESCE(ps.video_codec = smp.video_codec, false) AS video,
+                        measured.newer
+                        OR (smp.video_codec IS NOT NULL
+                            AND COALESCE(ps.audio_codec = smp.audio_codec,
+                                         ps.audio_codec IS NULL)) AS audio
              ) live
              WHERE ps.id = $1
             ",

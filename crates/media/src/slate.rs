@@ -12,10 +12,11 @@
 //! Each slate agrees with the format of the live stream, so the probe of a
 //! client (for example Jellyfin) gives the same decision for the slate and for
 //! the live stream. The relay reads the format from the live stream when it
-//! has data, and from the last measurement of the channel before that. The [`SpliceMuxer`] joins the slate and
-//! the live stream into one MPEG-TS program with fixed PIDs, a new PAT and PMT
-//! at each splice, a `discontinuity_indicator`, and rebased PTS and PCR values
-//! that always increase.
+//! has data, and from the last measurement of the channel before that. The
+//! [`SpliceMuxer`] joins the slate and the live stream into one MPEG-TS program
+//! with fixed PIDs, a new PAT and PMT at each splice, a
+//! `discontinuity_indicator`, and rebased PTS and PCR values that always
+//! increase.
 
 use std::{
     ffi::OsString,
@@ -33,11 +34,12 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::{
-    AcquireError, FfmpegInputAdapter, HttpTsSessionManager, HttpTsSourceSpec, MPEG_TS_PACKET_SIZE,
-    MpegTsRingConfig, PassiveStreamAnalyzer, ProcessInputSession, RingCursor, RingRead,
-    RingReadError, SessionStartError, StreamMetadata, ViewerByteStream, ViewerHandle,
+    AcquireError, ActiveStreamReader, FfmpegInputAdapter, HttpTsSessionManager, HttpTsSourceSpec,
+    MPEG_TS_PACKET_SIZE, MpegTsRingConfig, PassiveStreamAnalyzer, ProcessInputSession, RingCursor,
+    RingRead, RingReadError, SessionStartError, StreamMetadata, ViewerByteStream, ViewerHandle,
     ViewerStreamError,
-    psi::{PatPmtTracker, mpeg_crc32},
+    probe::codec_name_for_stream_type,
+    psi::{PatPmtTracker, dvb_audio_codec, mpeg_crc32},
 };
 
 /// Output PID of the program map table.
@@ -115,6 +117,13 @@ impl SlateVideoCodec {
     }
 }
 
+impl SlateVideoCodec {
+    /// Returns the slate codec for an MPEG-TS stream type.
+    fn from_stream_type(stream_type: u8) -> Option<Self> {
+        codec_name_for_stream_type(stream_type).and_then(Self::from_name)
+    }
+}
+
 /// The audio codec of a slate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SlateAudioCodec {
@@ -143,6 +152,17 @@ impl FrameRate {
         f64::from(self.numerator) / f64::from(self.denominator)
     }
 
+    /// Halves the rate until `pixels` for each frame stay in the limit.
+    fn limited(self, pixels: u32, pixels_per_second: u64) -> Self {
+        let mut rate = self;
+        while u64::from(pixels) * u64::from(rate.numerator)
+            > pixels_per_second * u64::from(rate.denominator)
+        {
+            rate.denominator *= 2;
+        }
+        rate
+    }
+
     /// Frames in one second, rounded up. The slate uses one keyframe each second.
     fn keyframe_interval(self) -> u32 {
         self.numerator.div_ceil(self.denominator).max(1)
@@ -161,6 +181,15 @@ const FRAME_RATES: [FrameRate; 8] = [
     FrameRate::new(60, 1),
 ];
 
+/// The most pixels in one second that an H.265 slate encodes: DCI 4K at
+/// 7.5 fps, or 1080p at 30 fps.
+///
+/// The H.265 encoder must stay above real time on a small server. Two fast
+/// cores encode 4K at 60 fps at less than half of real time. A slate shows
+/// still text, so a low frame rate has no visible effect. The size, the
+/// profile, and the bit depth stay the same as in the live media.
+const H265_SLATE_PIXELS_PER_SECOND: u64 = 4_096 * 2_160 * 15 / 2;
+
 /// The measured media data of a stream, as the passive capture stores it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeasuredStreamProfile {
@@ -175,6 +204,13 @@ pub struct MeasuredStreamProfile {
 }
 
 impl MeasuredStreamProfile {
+    /// True when the video codec is known and a slate cannot have it.
+    fn has_other_video_codec(&self) -> bool {
+        self.video_codec
+            .as_deref()
+            .is_some_and(|name| SlateVideoCodec::from_name(name).is_none())
+    }
+
     /// Replaces the stored values with the values of the live stream.
     ///
     /// A stored value stays only when the live stream has the same codec and
@@ -279,6 +315,11 @@ impl SlateProfile {
             .video_fps
             .and_then(nearest_frame_rate)
             .unwrap_or(defaults.frame_rate);
+        let frame_rate = if video == SlateVideoCodec::H265 {
+            frame_rate.limited(width * height, H265_SLATE_PIXELS_PER_SECOND)
+        } else {
+            frame_rate
+        };
         let audio = match measured.audio_codec.as_deref() {
             Some("ac3") => SlateAudioCodec::Ac3,
             Some("eac3") => SlateAudioCodec::Eac3,
@@ -744,19 +785,9 @@ fn is_audio_stream(stream_type: u8, descriptors: &[u8]) -> bool {
     match stream_type {
         0x03 | 0x04 | 0x0f | 0x11 | 0x81 | 0x82 | 0x83 | 0x84 | 0x87 => true,
         // DVB private data: AC-3, E-AC-3, DTS, and AAC descriptors.
-        0x06 => descriptor_tags(descriptors).any(|tag| matches!(tag, 0x6a | 0x7a | 0x7b | 0x7c)),
+        0x06 => dvb_audio_codec(descriptors).is_some(),
         _ => false,
     }
-}
-
-fn descriptor_tags(descriptors: &[u8]) -> impl Iterator<Item = u8> + '_ {
-    let mut offset = 0;
-    std::iter::from_fn(move || {
-        let tag = *descriptors.get(offset)?;
-        let length = usize::from(*descriptors.get(offset + 1)?);
-        offset += 2 + length;
-        Some(tag)
-    })
 }
 
 impl ProgramMap {
@@ -888,6 +919,9 @@ impl Segment {
 pub struct SpliceMuxer {
     fixed_video_codec: bool,
     video_codec_changed: bool,
+    /// The stream type of the first video that the output declared. It stays
+    /// when a later program has no video.
+    first_video_type: Option<u8>,
     current: Option<Segment>,
     pending: Option<Segment>,
     output_cc: [Option<u8>; 3],
@@ -932,13 +966,28 @@ impl SpliceMuxer {
     /// Records and returns a video codec change that the output cannot carry.
     fn reject_video_codec(&mut self, map: &ProgramMap) -> bool {
         if self.fixed_video_codec
-            && let Some(output) = self.output_map.as_ref().and_then(|map| map.video.as_ref())
+            && let Some(output) = self.first_video_type
             && let Some(input) = &map.video
-            && !same_video_codec(output.stream_type, input.stream_type)
+            && !same_video_codec(output, input.stream_type)
         {
             self.video_codec_changed = true;
         }
         self.video_codec_changed
+    }
+
+    /// The stream type of the first video in the output.
+    fn first_video_type(&self) -> Option<u8> {
+        self.first_video_type
+    }
+
+    /// Stores the program map of the output.
+    fn set_output_map(&mut self, map: Option<&ProgramMap>) {
+        self.output_map = map.cloned();
+        if self.first_video_type.is_none() {
+            self.first_video_type = map
+                .and_then(|map| map.video.as_ref())
+                .map(|video| video.stream_type);
+        }
     }
 
     /// The number of segments that started.
@@ -1083,7 +1132,7 @@ impl SpliceMuxer {
         segment.started = true;
         self.splices += 1;
         self.pmt_version = (self.pmt_version + 1) & 0x1f;
-        self.output_map.clone_from(&segment.map);
+        self.set_output_map(segment.map.as_ref());
         self.write_pat(out);
         self.write_pmt(out);
         if had_output && let Some(map) = segment.map.as_ref() {
@@ -1117,7 +1166,7 @@ impl SpliceMuxer {
             segment.role_started = [false; 3];
             segment.audio_gate = None;
             self.pmt_version = (self.pmt_version + 1) & 0x1f;
-            self.output_map.clone_from(&segment.map);
+            self.set_output_map(segment.map.as_ref());
             self.write_pmt(out);
         }
         if pid == PAT_PID {
@@ -1461,8 +1510,9 @@ pub(crate) fn is_keyframe(packet: &[u8], stream_type: u8) -> bool {
 /// A callback for each live viewer that the slate path opens.
 pub type ViewerHook = Arc<dyn Fn(&ViewerHandle) + Send + Sync>;
 
-/// A callback for the measured media format of each live viewer.
-pub type FormatHook = Arc<dyn Fn(&StreamMetadata) + Send + Sync>;
+/// A callback for the measured media format of each live viewer. The second
+/// value is the ID of the source stream that sent the media, when it is known.
+pub type FormatHook = Arc<dyn Fn(&StreamMetadata, Option<&str>) + Send + Sync>;
 
 /// Options for [`open_with_slates`].
 #[derive(Clone)]
@@ -1613,18 +1663,32 @@ pub async fn open_with_slates(
     }
 }
 
+/// The most bytes that one format probe reads.
+///
+/// This is about 25 s of a 10 Mbit/s stream, which is longer than the time
+/// between two keyframes. A stream without a readable header stops the probe.
+const FORMAT_PROBE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Reads the media format of one live viewer from the shared ring.
 struct FormatProbe {
-    /// `None` after the probe has all values or the ring closed.
+    /// `None` after the probe has all values, the ring closed, or the probe
+    /// read its byte limit.
     cursor: Option<RingCursor>,
+    remaining_bytes: usize,
+    active_stream: ActiveStreamReader,
+    /// The source stream of the first packets.
+    first_stream: Option<Arc<str>>,
     analyzer: PassiveStreamAnalyzer,
     reported: bool,
 }
 
 impl FormatProbe {
-    fn new(cursor: RingCursor) -> Self {
+    fn new(viewer: &ViewerHandle) -> Self {
         Self {
-            cursor: Some(cursor),
+            cursor: Some(viewer.passive_cursor()),
+            remaining_bytes: FORMAT_PROBE_BYTES,
+            active_stream: viewer.active_stream(),
+            first_stream: None,
             analyzer: PassiveStreamAnalyzer::new(),
             reported: false,
         }
@@ -1635,8 +1699,12 @@ impl FormatProbe {
         while let Some(cursor) = &mut self.cursor {
             match cursor.next(SLATE_BATCH_PACKETS).now_or_never() {
                 Some(Ok(RingRead::Packets { bytes, .. })) => {
+                    if self.first_stream.is_none() {
+                        self.first_stream = self.active_stream.stream_id();
+                    }
                     self.analyzer.push(&bytes);
-                    if self.analyzer.knows_slate_format() {
+                    self.remaining_bytes = self.remaining_bytes.saturating_sub(bytes.len());
+                    if self.analyzer.knows_slate_format() || self.remaining_bytes == 0 {
                         self.cursor = None;
                     }
                 }
@@ -1645,6 +1713,14 @@ impl FormatProbe {
                 None => return,
             }
         }
+    }
+
+    /// The source stream of all packets. Returns `None` when the session moved
+    /// to another stream after the first packets.
+    fn stream_id(&self) -> Option<Arc<str>> {
+        self.active_stream
+            .stream_id()
+            .filter(|id| self.first_stream.as_ref() == Some(id))
     }
 }
 
@@ -1721,6 +1797,8 @@ struct SlateDriver {
     options: SlateOptions,
     /// The encode parameters of the next slate.
     profile: SlateProfile,
+    /// True when the channel has a video codec that a slate cannot have.
+    other_video_codec: bool,
     /// The format of the latest live viewer.
     probe: Option<FormatProbe>,
     target: Duration,
@@ -1743,6 +1821,7 @@ impl SlateDriver {
             live: LiveState::Opening(open_future(&media, &source)),
             target: start_lead_target(source.viewer_delay()),
             profile: SlateProfile::from_measured(&options.measured),
+            other_video_codec: options.measured.has_other_video_codec(),
             muxer: if options.fixed_video_codec {
                 SpliceMuxer::with_fixed_video_codec()
             } else {
@@ -1782,7 +1861,7 @@ impl SlateDriver {
                 }
                 _ => {}
             }
-            let limit = self.slate_limit(deadline);
+            let limit = self.slate_limit(deadline, now);
             if now >= limit {
                 return None;
             }
@@ -1808,7 +1887,8 @@ impl SlateDriver {
     /// Without a known video codec, the request waits for the program map of
     /// the upstream. After a provider failure, only an output with a fixed
     /// video codec waits, because it cannot follow a slate in another codec.
-    fn slate_limit(&self, deadline: Instant) -> Instant {
+    /// Any other output gets its slate at `now`.
+    fn slate_limit(&self, deadline: Instant, now: Instant) -> Instant {
         let codec_known = self.options.measured.video_codec.is_some()
             || self
                 .probe
@@ -1823,9 +1903,7 @@ impl SlateDriver {
             LiveState::Waiting { viewer, .. } => {
                 grace_limit(deadline, viewer.startup_status()).max(codec_limit)
             }
-            LiveState::Idle { .. } if codec_known || !self.options.fixed_video_codec => {
-                Instant::now()
-            }
+            LiveState::Idle { .. } if codec_known || !self.options.fixed_video_codec => now,
             _ => codec_limit,
         }
     }
@@ -1835,7 +1913,7 @@ impl SlateDriver {
         if let Some(hook) = &self.options.viewer_hook {
             hook(&viewer);
         }
-        self.probe = Some(FormatProbe::new(viewer.passive_cursor()));
+        self.probe = Some(FormatProbe::new(&viewer));
         self.live = LiveState::Waiting {
             viewer,
             since: Instant::now(),
@@ -1859,6 +1937,7 @@ impl SlateDriver {
 
     /// Reads the format of the live viewer and selects the slate profile.
     fn read_format(&mut self) {
+        let output_type = self.output_video_type();
         let Some(probe) = self.probe.as_mut().filter(|probe| !probe.reported) else {
             return;
         };
@@ -1867,19 +1946,53 @@ impl SlateDriver {
         if !metadata.has_video() {
             return;
         }
-        let output_started = self.shown.is_some() || self.muxer.splices() > 0;
-        if !(self.options.fixed_video_codec && output_started) {
-            self.profile = SlateProfile::from_measured(&self.options.measured.with_live(metadata));
+        let measured = self.options.measured.with_live(metadata);
+        let profile = SlateProfile::from_measured(&measured);
+        let other_video_codec = measured.has_other_video_codec();
+        // A requested slate has no output yet, so only a started segment
+        // fixes the codec.
+        if output_type.is_none_or(|output| {
+            !other_video_codec && SlateVideoCodec::from_stream_type(output) == Some(profile.video)
+        }) {
+            self.profile = profile;
+            self.other_video_codec = other_video_codec;
         }
         if probe.cursor.is_none() || self.muxer.video_codec_changed() {
             probe.reported = true;
             if let Some(hook) = &self.options.format_hook {
-                hook(metadata);
+                hook(metadata, probe.stream_id().as_deref());
             }
         }
     }
 
-    /// Ends the output when the live media has another video codec.
+    /// The video stream type that an open output cannot change. Returns `None`
+    /// when the output has no video yet or can change its codec.
+    fn output_video_type(&self) -> Option<u8> {
+        self.muxer
+            .first_video_type()
+            .filter(|_| self.options.fixed_video_codec)
+    }
+
+    /// The encode parameters of the next slate. Returns `None` when a slate
+    /// cannot have the video codec that the output needs. The request then
+    /// waits for live media without a slate.
+    fn slate_profile(&self) -> Option<SlateProfile> {
+        let mut profile = self.profile;
+        match self.output_video_type() {
+            Some(output) => {
+                let codec = SlateVideoCodec::from_stream_type(output)?;
+                if profile.video != codec {
+                    profile.video = codec;
+                    profile.ten_bit = false;
+                }
+            }
+            None if self.options.fixed_video_codec && self.other_video_codec => return None,
+            None => {}
+        }
+        Some(profile)
+    }
+
+    /// Ends the output when an input has another video codec.
     fn end_on_codec_change(&mut self) {
         if !self.muxer.video_codec_changed() {
             return;
@@ -1888,7 +2001,7 @@ impl SlateDriver {
         warn!(
             channel = %self.source.key().source_id,
             slate_codec = ?self.profile.video,
-            "live media has another video codec than the output; the stream ends"
+            "an input has another video codec than the output; the stream ends"
         );
         self.finished = true;
     }
@@ -1922,6 +2035,7 @@ impl SlateDriver {
 
     /// The slate that the current live state needs.
     fn desired_slate(&self) -> Option<SlateKind> {
+        self.slate_profile()?;
         match &self.live {
             LiveState::Live(_) => None,
             LiveState::Splicing(_) => self.shown,
@@ -1946,7 +2060,7 @@ impl SlateDriver {
 
     /// Starts a new slate when the needed slate changes.
     fn ensure_slate(&mut self) {
-        let Some(kind) = self.desired_slate() else {
+        let (Some(kind), Some(profile)) = (self.desired_slate(), self.slate_profile()) else {
             return;
         };
         if self.shown == Some(kind) {
@@ -1968,7 +2082,7 @@ impl SlateDriver {
         let countdown = self.countdown();
         let ring = MpegTsRingConfig::new(SLATE_RING_PACKETS, SLATE_RING_PACKETS)
             .expect("the fixed slate ring configuration is valid");
-        match FfmpegInputAdapter::new().start_slate(kind, countdown, &self.profile, ring) {
+        match FfmpegInputAdapter::new().start_slate(kind, countdown, &profile, ring) {
             Ok(process) => {
                 info!(
                     channel = %self.source.key().source_id,
@@ -1994,7 +2108,10 @@ impl SlateDriver {
 
     fn on_active_read(&mut self, read: Result<RingRead, RingReadError>, out: &mut BytesMut) {
         match read {
-            Ok(RingRead::Packets { bytes, .. }) => self.muxer.push_current(&bytes, out),
+            Ok(RingRead::Packets { bytes, .. }) => {
+                self.muxer.push_current(&bytes, out);
+                self.end_on_codec_change();
+            }
             Ok(RingRead::Lagged { .. } | RingRead::GenerationBoundary { .. }) => {}
             Ok(RingRead::Closed { .. }) | Err(_) => {
                 warn!("stream slate stopped");
@@ -2012,6 +2129,7 @@ impl SlateDriver {
                 if self.muxer.push_pending(&bytes, out) {
                     self.active = self.incoming.take();
                 }
+                self.end_on_codec_change();
             }
             Ok(RingRead::Lagged { .. } | RingRead::GenerationBoundary { .. }) => {}
             Ok(RingRead::Closed { .. }) | Err(_) => {

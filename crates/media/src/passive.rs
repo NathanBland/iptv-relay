@@ -23,6 +23,8 @@ const MAX_ES_BYTES: usize = 192 * 1024;
 /// The bytes kept from a full video buffer, so an SPS that starts at the
 /// end of the old data is still complete with the new data.
 const SPS_CARRY_BYTES: usize = 1_024;
+/// The bytes of one ADTS header without its checksum.
+const ADTS_HEADER_BYTES: usize = 7;
 /// The maximum packets one ring read returns during sampling.
 const SAMPLE_READ_PACKETS: usize = 128;
 
@@ -66,6 +68,8 @@ pub struct PassiveStreamAnalyzer {
     video_type: Option<u8>,
     audio_type: Option<u8>,
     video_es: Vec<u8>,
+    /// The position of the header search in `video_es`.
+    video_scan: UnitScan,
     audio_es: Vec<u8>,
     metadata: StreamMetadata,
 }
@@ -137,12 +141,14 @@ impl PassiveStreamAnalyzer {
             // buffer stays bounded and still holds the next SPS.
             if self.video_es.len() + payload.len() > MAX_ES_BYTES {
                 let keep = SPS_CARRY_BYTES.min(self.video_es.len());
-                self.video_es.drain(..self.video_es.len() - keep);
+                let removed = self.video_es.len() - keep;
+                self.video_es.drain(..removed);
+                self.video_scan.shift(removed);
             }
             self.video_es.extend_from_slice(payload);
-            let info = self
-                .video_type
-                .and_then(|stream_type| find_sequence(stream_type, &self.video_es));
+            let info = self.video_type.and_then(|stream_type| {
+                find_sequence(stream_type, &self.video_es, &mut self.video_scan)
+            });
             if let Some(sps) = info {
                 self.metadata.video_width = Some(sps.width);
                 self.metadata.video_height = Some(sps.height);
@@ -162,6 +168,10 @@ impl PassiveStreamAnalyzer {
                 self.metadata.audio_sample_rate = Some(rate);
                 self.metadata.audio_channels = Some(channels);
                 self.audio_es = Vec::new();
+            } else if matches!(self.audio_type, Some(0x0f)) {
+                // Keep only the bytes that can start a header with new data.
+                let searched = self.audio_es.len().saturating_sub(ADTS_HEADER_BYTES - 1);
+                self.audio_es.drain(..searched);
             }
         }
     }
@@ -181,7 +191,11 @@ impl PassiveStreamAnalyzer {
                     video.get_or_insert((entry.pid, entry.stream_type));
                 }
                 0x03 | 0x04 | 0x0f | 0x11 | 0x80 | 0x81 | 0x82 | 0x83 | 0x84 | 0x87 => {
-                    audio.get_or_insert((entry.pid, entry.stream_type));
+                    let codec = codec_name_for_stream_type(entry.stream_type);
+                    audio.get_or_insert((entry.pid, entry.stream_type, codec));
+                }
+                0x06 if entry.dvb_audio.is_some() => {
+                    audio.get_or_insert((entry.pid, entry.stream_type, entry.dvb_audio));
                 }
                 _ => {}
             }
@@ -192,19 +206,24 @@ impl PassiveStreamAnalyzer {
             self.video_pid = Some(pid);
             self.video_type = Some(stream_type);
             self.video_es.clear();
+            self.video_scan = UnitScan::default();
             self.metadata.video_codec = codec_name_for_stream_type(stream_type).map(str::to_owned);
             self.metadata.video_width = None;
             self.metadata.video_height = None;
             self.metadata.video_fps = None;
             self.metadata.video_bit_depth = None;
         }
-        if let Some((pid, stream_type)) = audio
-            && (self.audio_pid, self.audio_type) != (Some(pid), Some(stream_type))
+        if let Some((pid, stream_type, codec)) = audio
+            && (
+                self.audio_pid,
+                self.audio_type,
+                self.metadata.audio_codec.as_deref(),
+            ) != (Some(pid), Some(stream_type), codec)
         {
             self.audio_pid = Some(pid);
             self.audio_type = Some(stream_type);
             self.audio_es.clear();
-            self.metadata.audio_codec = codec_name_for_stream_type(stream_type).map(str::to_owned);
+            self.metadata.audio_codec = codec.map(str::to_owned);
             self.metadata.audio_sample_rate = None;
             self.metadata.audio_channels = None;
         }
@@ -258,16 +277,34 @@ struct SpsInfo {
     bit_depth: Option<u8>,
 }
 
-/// Finds the first valid sequence header of a video elementary stream.
-fn find_sequence(stream_type: u8, data: &[u8]) -> Option<SpsInfo> {
+/// The position of a start code search in a buffer that grows.
+#[derive(Debug, Default)]
+struct UnitScan {
+    /// The first byte of the unit that has no end yet.
+    start: Option<usize>,
+    /// The first byte that the search did not examine.
+    index: usize,
+}
+
+impl UnitScan {
+    /// Moves the position after `removed` bytes left the start of the buffer.
+    fn shift(&mut self, removed: usize) {
+        self.start = self.start.and_then(|start| start.checked_sub(removed));
+        self.index = self.index.saturating_sub(removed);
+    }
+}
+
+/// Finds the first valid sequence header of a video elementary stream. The
+/// search continues from `scan`, so it examines only new data.
+fn find_sequence(stream_type: u8, data: &[u8], scan: &mut UnitScan) -> Option<SpsInfo> {
     match stream_type {
-        0x01 | 0x02 => find_unit(data, |unit| {
+        0x01 | 0x02 => find_unit(data, scan, |unit| {
             (unit[0] == 0xb3).then(|| parse_mpeg2_sequence(&unit[1..]))?
         }),
-        0x1b => find_unit(data, |unit| {
+        0x1b => find_unit(data, scan, |unit| {
             (unit[0] & 0x1f == 7).then(|| parse_sps(&unescape(&unit[1..])))?
         }),
-        0x24 => find_unit(data, |unit| {
+        0x24 => find_unit(data, scan, |unit| {
             let payload = unit.get(2..)?;
             ((unit[0] >> 1) & 0x3f == 33).then(|| hevc::parse_hevc_sps(&unescape(payload)))?
         }),
@@ -278,25 +315,23 @@ fn find_sequence(stream_type: u8, data: &[u8]) -> Option<SpsInfo> {
 /// Gives each complete unit that follows a start code to `parse` and returns
 /// the first result. A unit that reaches the end of the buffer can be partial,
 /// so the function ignores it.
-fn find_unit<T>(data: &[u8], parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
-    let mut start: Option<usize> = None;
-    let mut index = 0;
-    while index + 2 < data.len() {
-        if data[index] != 0 || data[index + 1] != 0 || data[index + 2] > 1 {
-            index += 1;
+fn find_unit<T>(data: &[u8], scan: &mut UnitScan, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    let UnitScan { start, index } = scan;
+    while *index + 2 < data.len() {
+        let at = *index;
+        *index += 1;
+        if data[at] != 0 || data[at + 1] != 0 || data[at + 2] > 1 {
             continue;
         }
         if let Some(begin) = start.take()
-            && begin < index
-            && let Some(result) = parse(&data[begin..index])
+            && begin < at
+            && let Some(result) = parse(&data[begin..at])
         {
             return Some(result);
         }
-        if data[index + 2] == 1 {
-            start = Some(index + 3);
-            index += 3;
-        } else {
-            index += 1;
+        if data[at + 2] == 1 {
+            *start = Some(at + 3);
+            *index = at + 3;
         }
     }
     None
@@ -526,7 +561,7 @@ fn find_adts_header(data: &[u8]) -> Option<(u32, u8)> {
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
         8_000, 7_350,
     ];
-    for window in data.windows(7) {
+    for window in data.windows(ADTS_HEADER_BYTES) {
         if window[0] == 0xff && window[1] & 0xf6 == 0xf0 {
             let rate_index = usize::from((window[2] >> 2) & 0x0f);
             let channel_config = ((window[2] & 1) << 2) | (window[3] >> 6);
@@ -591,13 +626,76 @@ mod tests {
         let data = [
             0, 0, 1, 0xb3, 0x2d, 0x01, 0xe0, 0x34, 0xff, 0xff, 0, 0, 1, 0xb8, 0,
         ];
-        let sequence = find_sequence(0x02, &data).unwrap();
+        let sequence = find_sequence(0x02, &data, &mut UnitScan::default()).unwrap();
         assert_eq!((sequence.width, sequence.height), (720, 480));
         assert_eq!(sequence.fps, Some(29.97));
         // The end of the data can cut the header, so it does not count.
-        assert!(find_sequence(0x02, &data[..10]).is_none());
-        assert!(find_sequence(0x10, &data).is_none());
+        assert!(find_sequence(0x02, &data[..10], &mut UnitScan::default()).is_none());
+        assert!(find_sequence(0x10, &data, &mut UnitScan::default()).is_none());
         assert!(parse_mpeg2_sequence(&[0, 0, 0, 0x14]).is_none());
+    }
+
+    #[test]
+    fn header_search_continues_after_the_old_data() {
+        let data = [
+            0, 0, 1, 0xb3, 0x2d, 0x01, 0xe0, 0x34, 0xff, 0xff, 0, 0, 1, 0xb8, 0,
+        ];
+        // One byte at a time gives the same result, and no byte is read again.
+        let mut scan = UnitScan::default();
+        let mut found = None;
+        for end in 1..=data.len() {
+            assert!(found.is_none());
+            let first = scan.index;
+            found = find_sequence(0x02, &data[..end], &mut scan);
+            assert!(scan.index >= first);
+            assert!(found.is_some() || scan.index + 2 >= end);
+            if end >= 13 {
+                break;
+            }
+        }
+        assert_eq!(found.map(|sequence| sequence.width), Some(720));
+        // The search does not examine data before its position.
+        let mut scan = UnitScan {
+            start: None,
+            index: 10,
+        };
+        assert!(find_sequence(0x02, &data, &mut scan).is_none());
+
+        // The search keeps its position when old data leaves the buffer.
+        let mut scan = UnitScan::default();
+        let mut video = vec![0xab; 100];
+        video.extend_from_slice(&data[..10]);
+        assert!(find_sequence(0x02, &video, &mut scan).is_none());
+        video.drain(..90);
+        scan.shift(90);
+        video.extend_from_slice(&data[10..]);
+        assert!(find_sequence(0x02, &video, &mut scan).is_some());
+        // A unit whose start left the buffer does not count.
+        let mut scan = UnitScan {
+            start: Some(5),
+            index: 20,
+        };
+        scan.shift(10);
+        assert_eq!((scan.start, scan.index), (None, 10));
+    }
+
+    #[test]
+    fn unreadable_audio_keeps_only_a_partial_header() {
+        let mut analyzer = PassiveStreamAnalyzer {
+            audio_pid: Some(0x101),
+            audio_type: Some(0x0f),
+            ..PassiveStreamAnalyzer::default()
+        };
+        let mut packet = [0xab_u8; MPEG_TS_PACKET_SIZE];
+        packet[..4].copy_from_slice(&[0x47, 0x01, 0x01, 0x10]);
+        // A header that starts at the end of one packet ends in the next one.
+        packet[MPEG_TS_PACKET_SIZE - 3..].copy_from_slice(&[0xff, 0xf1, 0x4c]);
+        analyzer.push(&packet);
+        assert_eq!(analyzer.audio_es.len(), ADTS_HEADER_BYTES - 1);
+        packet[4..8].copy_from_slice(&[0x80, 0x10, 0x00, 0x1f]);
+        analyzer.push(&packet);
+        assert_eq!(analyzer.metadata().audio_sample_rate, Some(48_000));
+        assert_eq!(analyzer.metadata().audio_channels, Some(2));
     }
 
     #[test]

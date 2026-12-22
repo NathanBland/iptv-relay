@@ -466,22 +466,27 @@ mod tests {
             ElementaryStreamInfo {
                 stream_type: 0x1b,
                 pid: 0x101,
+                dvb_audio: None,
             },
             ElementaryStreamInfo {
                 stream_type: 0x02,
                 pid: 0x102,
+                dvb_audio: None,
             },
             ElementaryStreamInfo {
                 stream_type: 0x04,
                 pid: 0x103,
+                dvb_audio: None,
             },
             ElementaryStreamInfo {
                 stream_type: 0x0f,
                 pid: 0x104,
+                dvb_audio: None,
             },
             ElementaryStreamInfo {
                 stream_type: 0xff,
                 pid: 0x105,
+                dvb_audio: None,
             },
         ];
         let quality = classify_streams(&streams);
@@ -494,6 +499,7 @@ mod tests {
         let streams = vec![ElementaryStreamInfo {
             stream_type: 0xfe,
             pid: 0x101,
+            dvb_audio: None,
         }];
         let quality = classify_streams(&streams);
         assert!(quality.video_codec.is_none());

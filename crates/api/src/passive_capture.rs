@@ -119,8 +119,10 @@ pub(crate) fn spawn_passive_capture(
         return;
     }
     let cursor = viewer.passive_cursor();
+    let stream = viewer.active_stream();
     tokio::spawn(async move {
-        if !sample_channel(&catalog, channel_id, cursor, PASSIVE_SAMPLE_WINDOW).await {
+        let active = || stream.stream_id()?.parse().ok();
+        if !sample_channel(&catalog, channel_id, cursor, PASSIVE_SAMPLE_WINDOW, active).await {
             release_sample_slot(channel_id, claimed_at);
         }
     });
@@ -128,16 +130,23 @@ pub(crate) fn spawn_passive_capture(
 
 /// Samples one channel and stores the result. Returns false when the next
 /// viewer must sample the channel again.
+///
+/// The result belongs to the primary stream. The function stores nothing when
+/// `active_stream` gives another stream, because the session then uses an
+/// alternate provider.
 pub(crate) async fn sample_channel(
     catalog: &CatalogRepository,
     channel_id: Uuid,
     cursor: RingCursor,
     window: Duration,
+    active_stream: impl Fn() -> Option<Uuid>,
 ) -> bool {
+    let first = active_stream();
     let Some(metadata) = sample_cursor_metadata(cursor, window).await else {
         debug!(%channel_id, "passive capture found no stream data");
         return false;
     };
+    let active = active_stream();
     let primary = match catalog.channel_playback_plan(channel_id).await {
         Ok(Some(plan)) => plan.candidates.first().map(|row| row.provider_stream_id),
         Ok(None) => None,
@@ -149,6 +158,10 @@ pub(crate) async fn sample_channel(
     let Some(provider_stream_id) = primary else {
         return false;
     };
+    if first != active || active != Some(provider_stream_id) {
+        debug!(%channel_id, "passive capture skips media of an alternate stream");
+        return false;
+    }
     let update = passive_update(provider_stream_id, &metadata);
     let seconds = i64::try_from(PASSIVE_CAPTURE_INTERVAL.as_secs()).unwrap_or(i64::MAX);
     if let Err(error) = catalog.record_passive_stream_info(&update, seconds).await {

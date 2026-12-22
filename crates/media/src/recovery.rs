@@ -1,6 +1,13 @@
 //! Public session diagnostics and bounded recovery policy.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -170,6 +177,40 @@ pub struct HttpTsSessionSnapshot {
     pub ring: RingSnapshot,
 }
 
+/// The source streams that an input can read, and the one that it reads now.
+#[derive(Debug, Default)]
+struct ActiveStream {
+    /// The stream ID of each URL of the input.
+    ids: Vec<Option<Arc<str>>>,
+    /// The URL that the input opened. A credential broker changes this value.
+    index: Arc<AtomicUsize>,
+}
+
+/// Reads the ID of the source stream that a session uses now.
+///
+/// The reader does not keep the session alive.
+#[derive(Clone, Debug)]
+pub struct ActiveStreamReader {
+    diagnostics: Arc<SessionDiagnostics>,
+}
+
+impl ActiveStreamReader {
+    pub(crate) fn new(diagnostics: Arc<SessionDiagnostics>) -> Self {
+        Self { diagnostics }
+    }
+
+    /// Returns `None` when the active endpoint has no stream ID.
+    #[must_use]
+    pub fn stream_id(&self) -> Option<Arc<str>> {
+        let active = self.diagnostics.active_stream.lock();
+        active
+            .ids
+            .get(active.index.load(Ordering::Relaxed))
+            .cloned()
+            .flatten()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SessionDiagnostics {
     key: HttpTsSessionKey,
@@ -177,6 +218,7 @@ pub(crate) struct SessionDiagnostics {
     adapter: Mutex<Option<SessionInputAdapter>>,
     base_server: Mutex<Option<String>>,
     active_provider_pool_id: Mutex<Option<Arc<str>>>,
+    active_stream: Mutex<ActiveStream>,
     inner: Mutex<DiagnosticsState>,
 }
 
@@ -210,6 +252,7 @@ impl SessionDiagnostics {
             adapter: Mutex::new(None),
             base_server: Mutex::new(None),
             active_provider_pool_id: Mutex::new(None),
+            active_stream: Mutex::default(),
             inner: Mutex::new(DiagnosticsState {
                 state: SessionState::Idle,
                 next_viewer_id: 1,
@@ -249,6 +292,11 @@ impl SessionDiagnostics {
 
     pub(crate) fn set_active_provider_pool(&self, pool_id: &Arc<str>) {
         *self.active_provider_pool_id.lock() = Some(Arc::clone(pool_id));
+    }
+
+    /// Records the streams of the active input and the index of the open one.
+    pub(crate) fn set_active_stream(&self, ids: Vec<Option<Arc<str>>>, index: Arc<AtomicUsize>) {
+        *self.active_stream.lock() = ActiveStream { ids, index };
     }
 
     pub(crate) fn adapter(&self) -> Option<SessionInputAdapter> {

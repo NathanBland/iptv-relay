@@ -61,16 +61,24 @@ fn input_pmt(layout: InputLayout) -> [u8; MPEG_TS_PACKET_SIZE] {
 }
 
 fn input_pmt_with_video(layout: InputLayout, video_type: u8) -> [u8; MPEG_TS_PACKET_SIZE] {
+    input_pmt_with(layout, video_type, 0x0f, &[])
+}
+
+/// Builds a program map with one audio stream that has extra descriptors.
+fn input_pmt_with(
+    layout: InputLayout,
+    video_type: u8,
+    audio_type: u8,
+    audio_descriptors: &[u8],
+) -> [u8; MPEG_TS_PACKET_SIZE] {
     let mut streams = Vec::new();
     if let Some(video) = layout.video_pid {
         streams.push((video_type, video, Vec::new()));
     }
     // An ISO 639 language descriptor on the audio stream.
-    streams.push((
-        0x0f,
-        layout.audio_pid,
-        vec![0x0a, 0x04, b'e', b'n', b'g', 0x00],
-    ));
+    let mut descriptors = vec![0x0a, 0x04, b'e', b'n', b'g', 0x00];
+    descriptors.extend_from_slice(audio_descriptors);
+    streams.push((audio_type, layout.audio_pid, descriptors));
     // A subtitle stream that the muxer drops.
     streams.push((0x06, 0x0777, vec![0x59, 0x00]));
     let mut section = vec![
@@ -1215,6 +1223,7 @@ async fn start_upstream(upstream: Upstream) -> HttpTsSourceSpec {
         format!("http://{address}/live.ts"),
         MpegTsRingConfig::new(4_096, 4_096).unwrap(),
     );
+    source.set_stream_id("stream-1");
     source.set_adapter_policy(crate::InputAdapterPolicy::NativeTs);
     // The fixtures have less media than this lead, so the viewer waits.
     source.set_viewer_delay(Duration::from_secs(20));
@@ -1236,7 +1245,8 @@ fn test_options(measured: MeasuredStreamProfile, codec_wait: u64) -> (SlateOptio
     let options = SlateOptions::new(measured)
         .with_grace(Duration::from_millis(100))
         .with_codec_wait(Duration::from_millis(codec_wait))
-        .with_format_hook(Arc::new(move |metadata| {
+        .with_format_hook(Arc::new(move |metadata, stream| {
+            assert_eq!(stream, Some("stream-1"));
             reported.lock().unwrap().push(metadata.clone());
         }));
     (options, formats)
@@ -1271,7 +1281,8 @@ async fn slow_upstream_gives_the_slate_its_codec() {
         (driver.profile.width, driver.profile.height),
         (1_920, 1_080)
     );
-    assert_eq!(driver.profile.frame_rate, FrameRate::new(60_000, 1_001));
+    // The live rate is 60000/1001. The H.265 slate has half of it.
+    assert_eq!(driver.profile.frame_rate, FrameRate::new(60_000, 2_002));
     let formats = formats.lock().unwrap();
     assert_eq!(formats.len(), 1);
     assert_eq!(formats[0].video_codec.as_deref(), Some("h265"));
@@ -1320,7 +1331,8 @@ async fn failed_upstream_waits_only_for_a_fixed_codec_output() {
     })
     .await;
     let manager = test_manager();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
     let limit = |measured, fixed| {
         let (mut options, _) = test_options(measured, 1_500);
         if fixed {
@@ -1328,10 +1340,10 @@ async fn failed_upstream_waits_only_for_a_fixed_codec_output() {
         }
         let mut driver = SlateDriver::new(manager.clone(), source.clone(), options);
         driver.fail(StartFailure::Provider);
-        driver.slate_limit(deadline)
+        driver.slate_limit(deadline, now)
     };
-    assert!(limit(MeasuredStreamProfile::default(), false) < deadline);
-    assert!(limit(stored_h264(), true) < deadline);
+    assert_eq!(limit(MeasuredStreamProfile::default(), false), now);
+    assert_eq!(limit(stored_h264(), true), now);
     assert_eq!(
         limit(MeasuredStreamProfile::default(), true),
         deadline + Duration::from_millis(1_500)
@@ -1406,4 +1418,214 @@ async fn same_live_codec_continues_the_fixed_codec_output() {
     let (driver, out, _) = splice_after_h264_slate(H264_FIXTURE).await;
     assert!(!driver.finished);
     assert!(!out.is_empty());
+}
+
+#[tokio::test]
+async fn full_provider_pool_gets_its_slate_at_once() {
+    let source = start_upstream(Upstream {
+        media: Some(H264_FIXTURE),
+        delay: Duration::ZERO,
+    })
+    .await;
+    let manager = test_manager();
+    let mut other = HttpTsSourceSpec::new(
+        crate::HttpTsSessionKey::new("provider", "other", 1),
+        "http://127.0.0.1:1/live.ts",
+        MpegTsRingConfig::new(4_096, 4_096).unwrap(),
+    );
+    other.set_adapter_policy(crate::InputAdapterPolicy::NativeTs);
+    // The only connection of the pool serves another channel.
+    let _viewer = manager.try_open(source).await.unwrap();
+    let (options, _) = test_options(stored_h264(), 0);
+    let started = Instant::now();
+    let opened = open_with_slates(manager, other, options.with_grace(Duration::from_secs(5))).await;
+    assert!(matches!(opened, SlatedOpen::Slated(_)), "{opened:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// A driver and a viewer whose ring has the format of the media.
+async fn waiting_driver(
+    media: &'static [u8],
+    measured: MeasuredStreamProfile,
+) -> (SlateDriver, ViewerHandle) {
+    let source = start_upstream(Upstream {
+        media: Some(media),
+        delay: Duration::ZERO,
+    })
+    .await;
+    let manager = test_manager();
+    let (options, _) = test_options(measured, 0);
+    let viewer = manager.try_open(source.clone()).await.unwrap();
+    let mut data = viewer.passive_cursor();
+    let driver = SlateDriver::new(manager, source, options.with_fixed_video_codec());
+    // Wait until the ring has the media format.
+    let mut analyzer = PassiveStreamAnalyzer::new();
+    while !analyzer.knows_slate_format() {
+        match data.next(SLATE_BATCH_PACKETS).await.unwrap() {
+            RingRead::Packets { bytes, .. } => analyzer.push(&bytes),
+            other => panic!("the ring must have media: {other:?}"),
+        }
+    }
+    (driver, viewer)
+}
+
+#[tokio::test]
+async fn live_media_that_wins_the_race_gives_later_slates_its_codec() {
+    let (mut driver, viewer) = waiting_driver(HEVC_FIXTURE, stored_h264()).await;
+    let mut out = BytesMut::new();
+    // The H.264 slate was requested, but it has no output yet.
+    driver.shown = Some(SlateKind::Starting);
+    driver.accept_viewer(viewer);
+    driver.muxer.begin_pending();
+    assert!(driver.muxer.push_pending(HEVC_FIXTURE, &mut out));
+    assert_eq!(driver.profile.video, SlateVideoCodec::H264);
+    assert_eq!(
+        driver.slate_profile().unwrap().video,
+        SlateVideoCodec::H265,
+        "the output codec wins before the format is known"
+    );
+    driver.read_format();
+    let profile = driver.slate_profile().unwrap();
+    assert_eq!(profile.video, SlateVideoCodec::H265);
+    assert!(profile.ten_bit);
+}
+
+/// Gives the fixture to a driver as the data of one slate process.
+#[allow(clippy::unnecessary_wraps)] // The driver reads a result.
+fn slate_read(media: &'static [u8]) -> Result<RingRead, RingReadError> {
+    Ok(RingRead::Packets {
+        generation: 0,
+        first_sequence: 0,
+        bytes: Bytes::from_static(media),
+    })
+}
+
+#[tokio::test]
+async fn slate_in_another_codec_ends_the_fixed_codec_output() {
+    for current in [false, true] {
+        let (mut driver, _viewer) = waiting_driver(H264_FIXTURE, stored_h264()).await;
+        driver.muxer = fixed_h264_muxer();
+        let mut out = BytesMut::new();
+        if current {
+            driver.on_active_read(slate_read(HEVC_FIXTURE), &mut out);
+        } else {
+            driver.muxer.begin_pending();
+            driver.on_incoming_read(slate_read(HEVC_FIXTURE), &mut out);
+        }
+        assert!(driver.finished, "current: {current}");
+    }
+}
+
+#[tokio::test]
+async fn codec_without_a_slate_waits_for_live_media() {
+    let mpeg4 = MeasuredStreamProfile {
+        video_codec: Some("mpeg4-video".into()),
+        ..MeasuredStreamProfile::default()
+    };
+    let (mut driver, viewer) = waiting_driver(H264_FIXTURE, mpeg4.clone()).await;
+    assert_eq!(driver.desired_slate(), None);
+    driver.ensure_slate();
+    assert!(driver.incoming.is_none() && driver.shown.is_none());
+    // The live media has a codec that a slate can have.
+    driver.accept_viewer(viewer);
+    driver.read_format();
+    assert_eq!(driver.desired_slate(), Some(SlateKind::Starting));
+    // An open MPEG-4 output gets no slate after a failure.
+    driver.muxer = SpliceMuxer::with_fixed_video_codec();
+    driver.muxer.first_video_type = Some(0x10);
+    assert_eq!(driver.desired_slate(), None);
+
+    // An output that can change its codec keeps the default slate.
+    let (options, _) = test_options(mpeg4, 0);
+    let driver = SlateDriver::new(driver.media.clone(), driver.source.clone(), options);
+    assert_eq!(driver.desired_slate(), Some(SlateKind::Starting));
+}
+
+#[test]
+fn audio_only_program_does_not_reset_the_fixed_codec() {
+    let mut muxer = fixed_h264_muxer();
+    let mut out = BytesMut::new();
+    let audio_only = InputLayout {
+        video_pid: None,
+        audio_pid: LAYOUT_A.audio_pid,
+        pcr_pid: LAYOUT_A.audio_pid,
+    };
+    let psi = |pmt: [u8; MPEG_TS_PACKET_SIZE]| [input_pat(), pmt].concat();
+    muxer.push_current(&psi(input_pmt(audio_only)), &mut out);
+    assert!(!muxer.video_codec_changed());
+    muxer.push_current(&psi(input_pmt_with_video(LAYOUT_A, H265)), &mut out);
+    assert!(muxer.video_codec_changed());
+}
+
+#[tokio::test]
+async fn format_probe_stops_at_its_byte_limit() {
+    let (_driver, viewer) = waiting_driver(HEVC_FIXTURE, stored_h264()).await;
+    let mut probe = FormatProbe::new(&viewer);
+    // The video of this open ring has no readable header.
+    let ring = crate::MpegTsRing::new(MpegTsRingConfig::new(64, 64).unwrap());
+    let video = ts_packet(0x300, true, 0, None, false, &[0xab; 100]);
+    ring.push(&[input_pat(), input_pmt(LAYOUT_A), video].concat())
+        .unwrap();
+    probe.cursor = Some(ring.subscribe());
+    probe.remaining_bytes = 4 * MPEG_TS_PACKET_SIZE;
+    probe.poll();
+    assert!(probe.cursor.is_some(), "the probe reads to its limit");
+    ring.push(&video.repeat(4)).unwrap();
+    probe.poll();
+    assert!(probe.cursor.is_none());
+    assert_eq!(probe.remaining_bytes, 0);
+    // The media belongs to one stream only while the session stays on it.
+    assert_eq!(probe.stream_id().as_deref(), Some("stream-1"));
+    probe.first_stream = Some("stream-2".into());
+    assert_eq!(probe.stream_id(), None);
+}
+
+#[test]
+fn h265_slates_have_a_limited_pixel_rate() {
+    let rate = |codec: &str, width, height, fps| {
+        SlateProfile::from_measured(&MeasuredStreamProfile {
+            video_codec: Some(codec.into()),
+            video_width: Some(width),
+            video_height: Some(height),
+            video_fps: Some(fps),
+            video_bit_depth: Some(10),
+            ..MeasuredStreamProfile::default()
+        })
+    };
+    for (width, height, fps, expected) in [
+        (3_840, 2_160, 60.0, FrameRate::new(60, 8)),
+        (3_840, 2_160, 25.0, FrameRate::new(25, 4)),
+        (1_920, 1_080, 59.94, FrameRate::new(60_000, 2_002)),
+        (1_920, 1_080, 30.0, FrameRate::new(30, 1)),
+        (1_280, 720, 60.0, FrameRate::new(60, 1)),
+    ] {
+        let profile = rate("h265", width, height, fps);
+        assert_eq!(profile.frame_rate, expected, "{width}x{height} {fps}");
+        assert_eq!(i64::from(profile.width), width);
+        assert_eq!(i64::from(profile.height), height);
+        assert!(profile.ten_bit);
+    }
+    // The H.264 encoder is fast, so its slate keeps the live rate.
+    let h264 = rate("h264", 3_840, 2_160, 60.0);
+    assert_eq!(h264.frame_rate, FrameRate::new(60, 1));
+}
+
+#[test]
+fn analyzer_reads_dvb_audio_descriptors() {
+    let mut analyzer = PassiveStreamAnalyzer::new();
+    for (descriptor, codec) in [
+        ([0x6a, 0x01, 0x00], "ac3"),
+        ([0x7a, 0x01, 0x00], "eac3"),
+        ([0x7b, 0x01, 0x00], "dts"),
+        ([0x7c, 0x01, 0x00], "aac"),
+    ] {
+        let pmt = input_pmt_with(LAYOUT_A, H264, 0x06, &descriptor);
+        analyzer.push(&[input_pat(), pmt].concat());
+        assert_eq!(analyzer.metadata().audio_codec.as_deref(), Some(codec));
+    }
+    // Private data without an audio descriptor is not audio.
+    let mut analyzer = PassiveStreamAnalyzer::new();
+    let pmt = input_pmt_with(LAYOUT_A, H264, 0x06, &[0x59, 0x00]);
+    analyzer.push(&[input_pat(), pmt].concat());
+    assert_eq!(analyzer.metadata().audio_codec, None);
 }

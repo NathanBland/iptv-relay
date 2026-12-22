@@ -227,6 +227,7 @@ pub enum CredentialBrokerError {
 /// A reconnectable loopback broker for one process session.
 pub struct CredentialBroker {
     input_source: InputSource,
+    active_url: Arc<AtomicUsize>,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -268,12 +269,13 @@ impl CredentialBroker {
             .map_err(|error| CredentialBrokerError::Bind { kind: error.kind() })?;
         let token = new_session_token();
         let token_hash = digest(token.as_bytes());
+        let active_url = Arc::new(AtomicUsize::new(0));
         let state = BrokerState {
             client,
             endpoint,
             token_hash,
             request_lock: Arc::new(Mutex::new(())),
-            preferred: Arc::new(AtomicUsize::new(0)),
+            preferred: Arc::clone(&active_url),
         };
         let app = Router::new()
             .route("/session/{token}", get(proxy_session))
@@ -290,6 +292,7 @@ impl CredentialBroker {
         let input_source = InputSource::loopback_http(&broker_url)?;
         Ok(Self {
             input_source,
+            active_url,
             shutdown: Some(shutdown),
             task: Some(task),
         })
@@ -349,9 +352,16 @@ impl CredentialBroker {
             InputSource::loopback_http(&format!("{base_url}/{session_token}/manifest.m3u8"))?;
         Ok(Self {
             input_source,
+            // The HLS broker reads only the first URL.
+            active_url: Arc::new(AtomicUsize::new(0)),
             shutdown: Some(shutdown),
             task: Some(task),
         })
+    }
+
+    /// The index of the URL that most recently opened the stream.
+    pub(crate) fn active_url(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.active_url)
     }
 
     pub fn input_source(&self) -> &InputSource {
@@ -1200,6 +1210,8 @@ mod tests {
         let broker = CredentialBroker::start(Client::new(), endpoint)
             .await
             .unwrap();
+        let active_url = broker.active_url();
+        assert_eq!(active_url.load(Ordering::Relaxed), 0);
         for _ in 0..2 {
             let response = Client::new()
                 .get(broker.input_source.broker_url().as_str())
@@ -1210,6 +1222,7 @@ mod tests {
             assert_eq!(response.text().await.unwrap(), "media-bytes");
         }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(active_url.load(Ordering::Relaxed), 1);
         broker.shutdown().await.unwrap();
     }
 

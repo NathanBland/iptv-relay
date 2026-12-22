@@ -611,6 +611,14 @@ impl BrokeredProcessInputSession {
         self.process.snapshot()
     }
 
+    /// The index of the endpoint URL that the broker opened.
+    pub(crate) fn active_url(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.broker
+            .as_ref()
+            .map(CredentialBroker::active_url)
+            .unwrap_or_default()
+    }
+
     /// Transfer this session and a provider slot to a cleanup task.
     ///
     /// Use the returned handle for a process-backed shared media session. The

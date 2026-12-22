@@ -7872,13 +7872,13 @@ fn slate_options(
             passive_capture::spawn_passive_capture(catalog.as_ref(), channel_id, viewer);
             rate_capture::spawn_rate_capture(catalog.as_ref(), provider_stream_id, viewer);
         }))
-        .with_format_hook(Arc::new(move |metadata: &iptv_media::StreamMetadata| {
-            passive_capture::spawn_format_store(
-                format_catalog.as_ref(),
-                provider_stream_id,
-                metadata,
-            );
-        }));
+        .with_format_hook(Arc::new(
+            move |metadata: &iptv_media::StreamMetadata, stream_id: Option<&str>| {
+                // The session can use an alternate stream of the plan.
+                let active = stream_id.and_then(|id| id.parse().ok());
+                passive_capture::spawn_format_store(format_catalog.as_ref(), active, metadata);
+            },
+        ));
     if container == OutputContainer::MpegTs {
         options
     } else {
@@ -8062,6 +8062,7 @@ fn database_source_spec(
         primary_url.clone(),
         ring,
     );
+    spec.set_stream_id(primary.provider_stream_id.to_string());
     spec.set_channel_name(plan.channel_name.clone());
     spec.set_viewer_delay(policy.pre_roll);
     spec.set_adapter_policy(adapter_policy);
@@ -8078,16 +8079,17 @@ fn database_source_spec(
     {
         for base in alternatives {
             if let Ok(url) = replace_url_origin(&primary_url, &base) {
-                spec.add_alternate(HttpTsEndpoint::for_provider(
-                    primary.provider_pool_id.to_string(),
-                    url,
-                ));
+                let mut endpoint =
+                    HttpTsEndpoint::for_provider(primary.provider_pool_id.to_string(), url);
+                endpoint.set_stream_id(primary.provider_stream_id.to_string());
+                spec.add_alternate(endpoint);
             }
         }
     }
     for (candidate, url, hls) in alternates {
         let mut endpoint =
             HttpTsEndpoint::for_provider(candidate.provider_pool_id.to_string(), url);
+        endpoint.set_stream_id(candidate.provider_stream_id.to_string());
         endpoint.set_input_format(if hls {
             BrokeredInputFormat::Hls(HlsBrokerConfig::default())
         } else {
@@ -14346,6 +14348,110 @@ mod tests {
         (channel_id, stream_id)
     }
 
+    /// Adds an alternate stream of a second provider to a channel.
+    async fn insert_alternate_stream(pool: &sqlx::PgPool, channel_id: Uuid, url: &str) -> Uuid {
+        let [account_id, snapshot_id, stream_id] = std::array::from_fn(|_| Uuid::now_v7());
+        sqlx::query(
+            r"
+            WITH account AS (
+                INSERT INTO provider_accounts (id, name, source_type, base_url_template)
+                VALUES ($1, 'alternate-source', 'm3u', $5)
+            ), snapshot AS (
+                INSERT INTO source_snapshots
+                    (id, provider_account_id, kind, status, checksum_sha256, byte_count, activated_at)
+                VALUES ($2, $1, 'm3u', 'active', 'alternate-checksum', 1, now())
+            ), stream AS (
+                INSERT INTO provider_streams
+                    (id, snapshot_id, provider_account_id, stable_key, name, url_template, supported)
+                VALUES ($3, $2, $1, 'format-2', 'Network One', $5, true)
+            )
+            INSERT INTO channel_streams (channel_id, provider_stream_id, priority) VALUES ($4, $3, 1)
+            ",
+        )
+        .bind(account_id)
+        .bind(snapshot_id)
+        .bind(stream_id)
+        .bind(channel_id)
+        .bind(url)
+        .execute(pool)
+        .await
+        .unwrap();
+        stream_id
+    }
+
+    #[tokio::test]
+    async fn alternate_stream_gets_its_own_measured_format() {
+        const H264: &[u8] = include_bytes!("../../../tests/fixtures/ts/h264_720p_aac.ts");
+
+        if std::env::var("IPTV_TEST_DATABASE_URL").is_err() {
+            eprintln!("IPTV_TEST_DATABASE_URL is unset; skipping PostgreSQL API integration test");
+            return;
+        }
+        let (admin, database, schema) = isolated_database().await;
+        let pool = database.pool();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = Router::new().route(
+            "/live.ts",
+            get(|| async {
+                let media =
+                    futures_util::stream::once(std::future::ready(
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(H264)),
+                    ));
+                Body::from_stream(futures_util::StreamExt::chain(
+                    media,
+                    futures_util::stream::pending(),
+                ))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let (channel_id, primary_id) = insert_format_channel(pool).await;
+        let alternate_id =
+            insert_alternate_stream(pool, channel_id, &format!("http://{address}/live.ts")).await;
+        // The primary provider refuses each connection.
+        sqlx::query(
+            "UPDATE provider_streams SET url_template = 'http://127.0.0.1:1/live.ts' WHERE id = $1",
+        )
+        .bind(primary_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let app_state = state_with_database(Some(database.clone()));
+        let source = channel_source_spec(&app_state, channel_id).await.unwrap();
+        assert_eq!(source.provider_stream_id, Some(primary_id));
+        let mut spec = source.spec;
+        spec.set_adapter_policy(InputAdapterPolicy::NativeTs);
+        // The fixture has less media than this lead, so the request waits.
+        spec.set_viewer_delay(Duration::from_secs(20));
+        let options = slate_options(
+            &app_state,
+            channel_id,
+            Some(primary_id),
+            MeasuredStreamProfile::default(),
+            OutputContainer::Matroska,
+        );
+        let open = tokio::spawn(open_with_slates(app_state.media.clone(), spec, options));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while measured_profile(&app_state, Some(alternate_id))
+                .await
+                .video_height
+                != Some(720)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the format must belong to the alternate stream");
+        assert_eq!(
+            measured_profile(&app_state, Some(primary_id)).await,
+            MeasuredStreamProfile::default()
+        );
+        open.abort();
+        drop(app_state);
+        drop_isolated_database(&admin, database, schema).await;
+    }
+
     #[tokio::test]
     async fn live_formats_reach_the_next_slate_and_failed_samples_do_not_block() {
         const HEVC: &[u8] = include_bytes!("../../../tests/fixtures/ts/hevc_main10_1080p_aac.ts");
@@ -14366,7 +14472,9 @@ mod tests {
             if !media.is_empty() {
                 ring.push(media).unwrap();
             }
-            passive_capture::sample_channel(&catalog, channel, ring.subscribe(), window).await
+            let active = || Some(stream_id);
+            passive_capture::sample_channel(&catalog, channel, ring.subscribe(), window, active)
+                .await
         };
 
         // No data, no video size, and no channel each allow a new sample.
@@ -14380,6 +14488,21 @@ mod tests {
         let measured = measured_profile(&app_state, Some(stream_id)).await;
         assert_eq!(measured.video_codec.as_deref(), Some("h265"));
         assert_eq!(measured.video_bit_depth, Some(10));
+
+        // A session on an alternate stream does not describe the primary.
+        let ring =
+            iptv_media::MpegTsRing::new(iptv_media::MpegTsRingConfig::new(4_096, 4_096).unwrap());
+        ring.push(include_bytes!(
+            "../../../tests/fixtures/ts/h264_720p_aac.ts"
+        ))
+        .unwrap();
+        let alternate = || Some(Uuid::now_v7());
+        let cursor = ring.subscribe();
+        assert!(
+            !passive_capture::sample_channel(&catalog, channel_id, cursor, window, alternate).await
+        );
+        let measured = measured_profile(&app_state, Some(stream_id)).await;
+        assert_eq!(measured.video_codec.as_deref(), Some("h265"));
 
         // The slate path stores the live format of each open.
         passive_capture::spawn_format_store(
